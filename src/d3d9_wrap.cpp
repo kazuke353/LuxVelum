@@ -768,7 +768,12 @@ public:
     MultisampleDecision PrepareMultisampling(UINT adapter, D3DDEVTYPE type, D3DPRESENT_PARAMETERS& used)
     {
         const MultisampleDecision decision = DecideMultisampling(adapter, type, used.MultiSampleType);
-        if (decision.method == DepthCopyMethod::None || GiveDepthAStencil(adapter, type, used))
+        if (decision.method == DepthCopyMethod::None)
+            return decision;
+        const char* broken = DepthCopyBrokenInDriver(decision.method);
+        if (broken[0])
+            return {DepthCopyMethod::None, broken};
+        if (GiveDepthAStencil(adapter, type, used))
             return decision;
         return {DepthCopyMethod::None, kNoMultisampledStencil};
     }

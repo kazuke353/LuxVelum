@@ -468,8 +468,7 @@ DepthCopyProbe ProbeDriver(IDirect3D9* d3d, UINT adapter, D3DDEVTYPE type)
         SUCCEEDED(d3d->GetAdapterDisplayMode(adapter, &mode)) ? mode.Format : D3DFMT_X8R8G8B8;
     if (SUCCEEDED(d3d->CheckDeviceFormat(adapter, type, adapterFormat, D3DUSAGE_RENDERTARGET, D3DRTYPE_SURFACE,
                                          kResz)))
-        return {AmdNaviDriverLoaded() ? DepthCopyMethod::None : DepthCopyMethod::Resz,
-                AmdNaviDriverLoaded() ? kAmdNaviReszBroken : ""};
+        return {DepthCopyMethod::Resz, ""};
     D3DADAPTER_IDENTIFIER9 id = {};
     if (FAILED(d3d->GetAdapterIdentifier(adapter, 0, &id)) || id.VendorId != kNvidiaVendorId)
         return {DepthCopyMethod::None, "the driver has no RESZ depth resolve and the adapter is not NVIDIA"};
