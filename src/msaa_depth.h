@@ -20,6 +20,7 @@ struct DepthCopyProbe
 };
 
 DepthCopyProbe ProbeDepthCopy(IDirect3D9* d3d, UINT adapter, D3DDEVTYPE type);
+const char* DepthCopyBrokenInDriver(DepthCopyMethod method);
 void ForceDepthCopyMethod(int method);
 
 using LibraryLoader = HMODULE(WINAPI*)(LPCWSTR file, HANDLE reserved, DWORD flags);

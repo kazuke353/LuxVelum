@@ -16,6 +16,10 @@
 namespace
 {
 constexpr unsigned kNvidiaVendorId = 0x10DE;
+constexpr const wchar_t* kAmdNaviDriver = L"amdxn32.dll";
+constexpr const char* kAmdNaviReszBroken =
+    "AMD's Direct3D 9 driver for current Radeons (amdxn32.dll) does not copy multisampled depth through RESZ: "
+    "older versions copy nothing and newer ones stop answering";
 constexpr D3DFORMAT kResz = static_cast<D3DFORMAT>(MAKEFOURCC('R', 'E', 'S', 'Z'));
 constexpr DWORD kReszCopyCode = 0x7FA05000;
 constexpr unsigned kNvapiInitializeId = 0x0150E828;
@@ -452,6 +456,11 @@ DepthCopyProbe ForcedProbe()
     return {forced, forced == DepthCopyMethod::None ? "no depth copy method (forced by the harness)" : ""};
 }
 
+bool AmdNaviDriverLoaded()
+{
+    return GetModuleHandleW(kAmdNaviDriver) != nullptr;
+}
+
 DepthCopyProbe ProbeDriver(IDirect3D9* d3d, UINT adapter, D3DDEVTYPE type)
 {
     D3DDISPLAYMODE mode = {};
@@ -459,7 +468,8 @@ DepthCopyProbe ProbeDriver(IDirect3D9* d3d, UINT adapter, D3DDEVTYPE type)
         SUCCEEDED(d3d->GetAdapterDisplayMode(adapter, &mode)) ? mode.Format : D3DFMT_X8R8G8B8;
     if (SUCCEEDED(d3d->CheckDeviceFormat(adapter, type, adapterFormat, D3DUSAGE_RENDERTARGET, D3DRTYPE_SURFACE,
                                          kResz)))
-        return {DepthCopyMethod::Resz, ""};
+        return {AmdNaviDriverLoaded() ? DepthCopyMethod::None : DepthCopyMethod::Resz,
+                AmdNaviDriverLoaded() ? kAmdNaviReszBroken : ""};
     D3DADAPTER_IDENTIFIER9 id = {};
     if (FAILED(d3d->GetAdapterIdentifier(adapter, 0, &id)) || id.VendorId != kNvidiaVendorId)
         return {DepthCopyMethod::None, "the driver has no RESZ depth resolve and the adapter is not NVIDIA"};
@@ -471,6 +481,12 @@ DepthCopyProbe ProbeDriver(IDirect3D9* d3d, UINT adapter, D3DDEVTYPE type)
         return {DepthCopyMethod::None, nvapi.unavailable};
     return {DepthCopyMethod::Nvapi, ""};
 }
+}
+
+const char* DepthCopyBrokenInDriver(DepthCopyMethod method)
+{
+    const bool broken = !DepthCopyMethodForced() && method == DepthCopyMethod::Resz && AmdNaviDriverLoaded();
+    return broken ? kAmdNaviReszBroken : "";
 }
 
 const char* DepthCopyMethodName(DepthCopyMethod method)

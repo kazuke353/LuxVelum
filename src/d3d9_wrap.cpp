@@ -987,6 +987,13 @@ SceneDepth FogDevice::Depth() const
 bool FogDevice::CopyMultisampledDepth(DepthCopyMethod method, const D3DPRESENT_PARAMETERS& used)
 {
     ReleaseDepth();
+    const char* broken = DepthCopyBrokenInDriver(method);
+    if (broken[0])
+    {
+        VF_LOG_INFO("multisampled depth copy by %s not tried: %s", DepthCopyMethodName(method), broken);
+        KeepSingleSampled(broken);
+        return false;
+    }
     D3DSURFACE_DESC desc = {};
     const bool bound = SUCCEEDED(m_real->GetDepthStencilSurface(&m_clientDepth)) && m_clientDepth &&
                        SUCCEEDED(m_clientDepth->GetDesc(&desc));
