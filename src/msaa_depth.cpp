@@ -28,7 +28,6 @@ constexpr float kFirstTestDepth = 0.3125f;
 constexpr float kSecondTestDepth = 0.75f;
 constexpr float kTestTolerance = 1.0f / 65535.0f;
 constexpr float kClearedDepth = 1.0f;
-constexpr double kQueryWaitSeconds = 0.5;
 constexpr DWORD kMaxRenderTargets = 4;
 constexpr DWORD kAllColourChannels = 0xF;
 
@@ -381,78 +380,6 @@ bool CopyOutTexels(const DepthReadback& r, int count, float* values)
     return true;
 }
 
-double Seconds()
-{
-    static const double frequency = [] {
-        LARGE_INTEGER f;
-        QueryPerformanceFrequency(&f);
-        return static_cast<double>(f.QuadPart);
-    }();
-    LARGE_INTEGER now;
-    QueryPerformanceCounter(&now);
-    return static_cast<double>(now.QuadPart) / frequency;
-}
-
-template <typename T>
-bool WaitForQuery(IDirect3DQuery9* query, T& value, double deadline)
-{
-    HRESULT result = S_FALSE;
-    while ((result = query->GetData(&value, sizeof(value), D3DGETDATA_FLUSH)) == S_FALSE && Seconds() < deadline)
-    {
-    }
-    return result == S_OK;
-}
-
-struct CopyTimer
-{
-    IDirect3DQuery9* disjoint = nullptr;
-    IDirect3DQuery9* frequency = nullptr;
-    IDirect3DQuery9* start = nullptr;
-    IDirect3DQuery9* end = nullptr;
-
-    CopyTimer() = default;
-    CopyTimer(const CopyTimer&) = delete;
-    CopyTimer& operator=(const CopyTimer&) = delete;
-    ~CopyTimer()
-    {
-        SafeRelease(end);
-        SafeRelease(start);
-        SafeRelease(frequency);
-        SafeRelease(disjoint);
-    }
-};
-
-float TimedCopy(IDirect3DDevice9* dev, const DepthCopy& copy, bool& copied)
-{
-    CopyTimer timer;
-    const bool timed = SUCCEEDED(dev->CreateQuery(D3DQUERYTYPE_TIMESTAMPDISJOINT, &timer.disjoint)) &&
-                       SUCCEEDED(dev->CreateQuery(D3DQUERYTYPE_TIMESTAMPFREQ, &timer.frequency)) &&
-                       SUCCEEDED(dev->CreateQuery(D3DQUERYTYPE_TIMESTAMP, &timer.start)) &&
-                       SUCCEEDED(dev->CreateQuery(D3DQUERYTYPE_TIMESTAMP, &timer.end));
-    if (!timed)
-    {
-        copied = copy.Copy(dev);
-        return -1.0f;
-    }
-    timer.disjoint->Issue(D3DISSUE_BEGIN);
-    timer.frequency->Issue(D3DISSUE_END);
-    timer.start->Issue(D3DISSUE_END);
-    copied = copy.Copy(dev);
-    timer.end->Issue(D3DISSUE_END);
-    timer.disjoint->Issue(D3DISSUE_END);
-    const double deadline = Seconds() + kQueryWaitSeconds;
-    BOOL disjoint = TRUE;
-    UINT64 ticksPerSecond = 0;
-    UINT64 begin = 0;
-    UINT64 finish = 0;
-    const bool read = WaitForQuery(timer.disjoint, disjoint, deadline) &&
-                      WaitForQuery(timer.frequency, ticksPerSecond, deadline) &&
-                      WaitForQuery(timer.start, begin, deadline) && WaitForQuery(timer.end, finish, deadline);
-    if (!read || disjoint || !ticksPerSecond || finish < begin)
-        return -1.0f;
-    return static_cast<float>(static_cast<double>(finish - begin) * 1000.0 / static_cast<double>(ticksPerSecond));
-}
-
 void ClearDepthHalves(IDirect3DDevice9* dev, const D3DSURFACE_DESC& desc, float left, float right)
 {
     const LONG middle = static_cast<LONG>(desc.Width / 2);
@@ -499,11 +426,7 @@ bool RunTestRounds(IDirect3DDevice9* dev, const DepthCopy& copy, IDirect3DSurfac
         if (!BindTestTargets(dev, source, desc))
             return false;
         ClearDepthHalves(dev, desc, rounds[round][0], rounds[round][1]);
-        bool copied = false;
-        if (round == 0)
-            test.copyMilliseconds = TimedCopy(dev, copy, copied);
-        else
-            copied = copy.Copy(dev);
+        const bool copied = copy.Copy(dev);
         const bool read = copied && ReadDepthTexels(dev, destination, texels, 2, test.read);
         for (int i = 0; i < 2; ++i)
         {
