@@ -258,8 +258,68 @@ void CheckGrassBladeWeights()
           "texcoord, wrapped as the texture wraps, and the stock texcoord weighting where no surveyed blade lies");
 }
 
+IDirect3DDevice9* DeviceWithoutGraphics(IDirect3D9* d3d)
+{
+    D3DPRESENT_PARAMETERS pp = {};
+    pp.Windowed = TRUE;
+    pp.SwapEffect = D3DSWAPEFFECT_DISCARD;
+    pp.BackBufferFormat = D3DFMT_UNKNOWN;
+    pp.BackBufferWidth = pp.BackBufferHeight = 16;
+    pp.hDeviceWindow = GetDesktopWindow();
+    IDirect3DDevice9* dev = nullptr;
+    const HRESULT hr = d3d ? d3d->CreateDevice(0, D3DDEVTYPE_NULLREF, pp.hDeviceWindow,
+                                               D3DCREATE_SOFTWARE_VERTEXPROCESSING, &pp, &dev)
+                           : E_FAIL;
+    if (FAILED(hr))
+        std::printf("a device without graphics could not be created (0x%08lX)\n", hr);
+    return SUCCEEDED(hr) ? dev : nullptr;
+}
+
+bool BelongsTo(IDirect3DTexture9* texture, const IDirect3DDevice9* dev)
+{
+    IDirect3DDevice9* owner = nullptr;
+    if (!texture || FAILED(texture->GetDevice(&owner)) || !owner)
+        return false;
+    owner->Release();
+    return owner == dev;
+}
+
+IDirect3DTexture9* WeightsForADrawOn(IDirect3DDevice9* dev)
+{
+    return GrassWeightTextureForDraw(dev, D3DPT_TRIANGLELIST, 0, 0, 1);
+}
+
+void CheckGrassWeightsFollowAReplacedDevice()
+{
+    const HMODULE library = LoadLibraryW(L"d3d9.dll");
+    const auto create = reinterpret_cast<IDirect3D9*(WINAPI*)(UINT)>(
+        library ? GetProcAddress(library, "Direct3DCreate9") : nullptr);
+    IDirect3D9* d3d = create ? create(D3D_SDK_VERSION) : nullptr;
+    IDirect3DDevice9* replaced = DeviceWithoutGraphics(d3d);
+    IDirect3DDevice9* current = DeviceWithoutGraphics(d3d);
+    Check(replaced && current, "two devices for the grass weight check");
+    if (replaced && current)
+    {
+        Check(BelongsTo(WeightsForADrawOn(replaced), replaced), "grass weights are made on the device that draws");
+        IDirect3DTexture9* const weights = WeightsForADrawOn(current);
+        Check(BelongsTo(weights, current),
+              "a new device gets grass weights of its own while the replaced one is still alive");
+        ReleaseGrassWeightTextures(replaced);
+        Check(BelongsTo(WeightsForADrawOn(current), current) && WeightsForADrawOn(current) == weights,
+              "the replaced device's late release leaves the new device's grass weights alone");
+    }
+    ReleaseGrassWeightTextures(current);
+    if (current)
+        current->Release();
+    if (replaced)
+        replaced->Release();
+    if (d3d)
+        d3d->Release();
+}
+
 void CheckGrassWind()
 {
+    CheckGrassWeightsFollowAReplacedDevice();
     CheckGrassBladeWeights();
     CheckSolidClutterStaysStill();
     Check(MotionOf(MicrosoftAssembled(std::string(kVertexShaderHead) + GrassMotionSource(false))) ==

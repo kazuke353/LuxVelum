@@ -46,6 +46,7 @@ struct GrassSurveyState
 {
     std::unordered_map<const void*, WeighedTexture> weighed;
     IDirect3DTexture9* stock = nullptr;
+    const IDirect3DDevice9* owner = nullptr;
     unsigned surveysThisFrame = 0;
     bool onGlueScreens = false;
     bool unindexedNoted = false;
@@ -494,6 +495,25 @@ void ForgetWeighedTextures(GrassSurveyState& state)
     state.weighed.clear();
 }
 
+void ForgetWeightTextures(GrassSurveyState& state)
+{
+    ForgetWeighedTextures(state);
+    if (state.stock)
+        state.stock->Release();
+    state.stock = nullptr;
+    state.owner = nullptr;
+}
+
+void HandWeightTexturesTo(const IDirect3DDevice9* dev, GrassSurveyState& state)
+{
+    if (state.owner == dev)
+        return;
+    if (state.owner)
+        VF_LOG_INFO("grass blades: %zu weight maps of the replaced device forgotten", state.weighed.size());
+    ForgetWeightTextures(state);
+    state.owner = dev;
+}
+
 bool SurveyDraw(IDirect3DDevice9* dev, IDirect3DBaseTexture9* texture, D3DPRIMITIVETYPE type, INT baseVertex,
                 UINT startIndex, UINT primitives, WeighedTexture& weighed)
 {
@@ -674,9 +694,12 @@ bool VertexTexturesUsable(IDirect3DDevice9* dev, UINT adapter, D3DDEVTYPE device
 IDirect3DTexture9* GrassWeightTextureForDraw(IDirect3DDevice9* dev, D3DPRIMITIVETYPE type, INT baseVertex,
                                              UINT startIndex, UINT primitives)
 {
+    if (!dev)
+        return nullptr;
     GrassSurveyState& state = State();
+    HandWeightTexturesTo(dev, state);
     Held<IDirect3DBaseTexture9> texture;
-    if (!dev || FAILED(dev->GetTexture(0, &texture.p)) || !texture.p)
+    if (FAILED(dev->GetTexture(0, &texture.p)) || !texture.p)
         return StockTexture(dev);
     auto found = state.weighed.find(texture.p);
     if (found == state.weighed.end())
@@ -702,13 +725,11 @@ IDirect3DTexture9* GrassWeightTextureForDraw(IDirect3DDevice9* dev, D3DPRIMITIVE
 }
 
 
-void ReleaseGrassWeightTextures()
+void ReleaseGrassWeightTextures(const IDirect3DDevice9* dev)
 {
     GrassSurveyState& state = State();
-    ForgetWeighedTextures(state);
-    if (state.stock)
-        state.stock->Release();
-    state.stock = nullptr;
+    if (state.owner == dev)
+        ForgetWeightTextures(state);
 }
 
 void StartGrassSurveyFrame(bool onGlueScreens)

@@ -60,6 +60,6 @@ float GrassWeightTexelAt(const std::vector<float>& texels, float u, float v);
 bool VertexTexturesUsable(IDirect3DDevice9* dev, UINT adapter, D3DDEVTYPE deviceType);
 IDirect3DTexture9* GrassWeightTextureForDraw(IDirect3DDevice9* dev, D3DPRIMITIVETYPE type, INT baseVertex,
                                              UINT startIndex, UINT primitives);
-void ReleaseGrassWeightTextures();
+void ReleaseGrassWeightTextures(const IDirect3DDevice9* dev);
 void StartGrassSurveyFrame(bool onGlueScreens);
 void NoteGrassDrawnWithoutIndices(const char* call);

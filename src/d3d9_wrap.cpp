@@ -1115,7 +1115,7 @@ FogDevice::~FogDevice()
     m_water.ReleaseAll();
     m_renderer.ReleaseAll();
     ReleaseDepth();
-    ReleaseGrassWeightTextures();
+    ReleaseGrassWeightTextures(m_real);
     m_real->Release();
     m_parent->Release();
 }
