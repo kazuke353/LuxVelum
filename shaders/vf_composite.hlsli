@@ -1,8 +1,5 @@
-#if SAMPLES_AUTHORED_NOISE
+#if SAMPLES_AUTHORED_NOISE || LOCAL_LIGHTS
 #define SUN_SHADOW 0
-#endif
-#if LOCAL_LIGHTS
-#define SUN_SHADOW_RAMP 0
 #endif
 #include "vf_integrate.hlsli"
 

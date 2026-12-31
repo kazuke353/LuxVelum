@@ -10,10 +10,6 @@
 #define SUN_SHADOW 1
 #endif
 
-#ifndef SUN_SHADOW_RAMP
-#define SUN_SHADOW_RAMP 1
-#endif
-
 #ifndef LOCAL_LIGHTS
 #define LOCAL_LIGHTS 1
 #endif
@@ -37,8 +33,8 @@ static const float kSunShadowMinThickness = 15;
 static const float kSunShadowThicknessPerYard = 0.35;
 static const float kSunShadowNearViewZ = 0.5;
 static const float kSunVisibilityLevels = 255;
+static const float kLargestPackedHaloShadow = 0.999;
 static const bool kShadowsSunlight = SUN_SHADOW;
-static const bool kRampsSunShadow = SUN_SHADOW_RAMP;
 
 float4 cLight : register(c9);
 float4 cSunShadow : register(c10);
@@ -182,9 +178,9 @@ float ShadowDensityScale(FogLayer layer)
     return lerp(1, layer.shadowDensity, HorizonShadow(layer));
 }
 
-float SkyDensityScale(FogLayer layer, float skyMask, float upward)
+float SkyDensityScale(FogLayer layer, float skyUpward)
 {
-    return skyMask > 0 ? exp(-upward * layer.skyFalloff) : 1;
+    return exp(-skyUpward * layer.skyFalloff);
 }
 
 float LayerPhase(FogLayer layer, float cosAngle, float haloShadow)
@@ -236,19 +232,21 @@ float SunVisibility(float3 viewDirection, float marchLength, float jitter)
     return lit / kSunShadowPoints;
 }
 
-float PackJitterAndSunVisibility(float jitter, float sunVisibility)
+float2 PackSunVisibility(float2 screenHaloShadow, float sunVisibility)
 {
-    return floor(saturate(sunVisibility) * kSunVisibilityLevels + 0.5) + jitter;
+    return float2(floor(saturate(sunVisibility) * kSunVisibilityLevels + 0.5) +
+                      min(screenHaloShadow.x, kLargestPackedHaloShadow),
+                  screenHaloShadow.y);
 }
 
-float UnpackJitter(float jitterAndSun)
+float2 UnpackHaloShadow(float2 haloShadowAndSun)
 {
-    return frac(jitterAndSun);
+    return kShadowsSunlight ? float2(frac(haloShadowAndSun.x), haloShadowAndSun.y) : haloShadowAndSun;
 }
 
-float UnpackSunVisibility(float jitterAndSun)
+float UnpackSunVisibility(float2 haloShadowAndSun)
 {
-    return floor(jitterAndSun) / kSunVisibilityLevels;
+    return floor(haloShadowAndSun.x) / kSunVisibilityLevels;
 }
 
 float SunShadowStrength()
@@ -261,12 +259,11 @@ float SampledSunVisibility(float2 pixel)
     return tex2Dlod(sSunShadow, float4(LowResTexelToUv(FullPixelToLowResTexel(pixel)), 0, 0)).r;
 }
 
-float StepSunVisibility(float sunVisibility, float stepMiddle, float marchLength)
+float SunVisibilityAt(float2 haloShadowAndSun, float sampleDistance, float marchLength)
 {
-    [flatten] if (!kRampsSunShadow)
-        return sunVisibility;
+    float sunVisibility = UnpackSunVisibility(haloShadowAndSun);
     float shadowEnd = SunShadowEnd(marchLength);
-    return lerp(sunVisibility, 1, saturate((stepMiddle - shadowEnd * 0.75) / (shadowEnd * 0.25 + 1e-3)));
+    return lerp(sunVisibility, 1, saturate((sampleDistance - shadowEnd * 0.75) / (shadowEnd * 0.25 + 1e-3)));
 }
 
 struct MarchRay
@@ -275,7 +272,7 @@ struct MarchRay
     float3 directionWorld;
     float cameraHeight;
     float heightPerYard;
-    float2 screenHaloShadow;
+    float2 haloShadowAndSun;
 };
 
 float DensityVariationAlongRay(MarchRay ray, float distanceAlongRay)
@@ -318,7 +315,7 @@ float LayerVariation(StepVariation step, MarchRay ray, float sampleDistance)
     return DensityVariationAlongRay(ray, sampleDistance);
 }
 
-void AccumulateLayer(FogLayer layer, int layerIndex, float noiseDensity, float cosToLight, float sunScale,
+void AccumulateLayer(FogLayer layer, int layerIndex, float noiseDensity, float cosToLight, float marchLength,
                      float skyDensityScale, float stepStart, float stepEnd, float jitter, MarchRay ray,
                      StepVariation stepVariation, inout float3 radiance, inout float opticalDepth)
 {
@@ -335,13 +332,15 @@ void AccumulateLayer(FogLayer layer, int layerIndex, float noiseDensity, float c
     float variation = 1;
     [branch] if (layer.densityVariation > 0 && cDensityVariation.x > 0)
         variation = WeightedVariation(LayerVariation(stepVariation, ray, sampleDistance), layer.densityVariation);
-    float directLight = (1 - shadow) * sunScale;
+    float directLight = 1 - shadow;
+    [flatten] if (kShadowsSunlight)
+        directLight *= SunVisibilityAt(ray.haloShadowAndSun, sampleDistance, marchLength);
     float layerOpticalDepth = layer.density * skyDensityScale * layerLength * distanceCurve * heightProfile *
                               shadowDensityScale * variation * noiseDensity;
     float3 emissive = lerp(layer.emissive, layer.shadowEmissive, shadow);
     [flatten] if (kSamplesAuthoredNoise && layerIndex < kNoisyLayers)
         emissive = lerp(emissive, LayerNoiseFade(layerIndex), 1 - noiseDensity);
-    float phase = LayerPhase(layer, cosToLight, HaloShadowAt(sampleDistance, ray.screenHaloShadow));
+    float phase = LayerPhase(layer, cosToLight, HaloShadowAt(sampleDistance, UnpackHaloShadow(ray.haloShadowAndSun)));
     radiance += (layer.diffuse * (directLight * phase) + emissive) * layerOpticalDepth;
     opticalDepth += layerOpticalDepth;
 }
@@ -351,17 +350,16 @@ float3 StepSamplePosition(MarchRay ray, float stepStart, float stepEnd, float ji
     return CameraPositionWorld() + ray.directionWorld * (stepStart + (stepEnd - stepStart) * jitter);
 }
 
-void AccumulateLayers(float4 noiseDensities, float cosToLight, float sunScale, float skyMask, float upward,
-                      float stepStart, float stepEnd, float jitter, MarchRay ray, StepVariation stepVariation,
-                      inout float3 radiance,
-                      inout float opticalDepth)
+void AccumulateLayers(float4 noiseDensities, float cosToLight, float marchLength, float skyUpward, float stepStart,
+                      float stepEnd, float jitter, MarchRay ray, StepVariation stepVariation,
+                      inout float3 radiance, inout float opticalDepth)
 {
     [branch] if (kUnrollsLayers)
     {
         [unroll] for (int j = 0; j < kFogLayers; j++)
         {
             FogLayer layer = LoadConstantFogLayer(j);
-            AccumulateLayer(layer, j, noiseDensities[j], cosToLight, sunScale, SkyDensityScale(layer, skyMask, upward),
+            AccumulateLayer(layer, j, noiseDensities[j], cosToLight, marchLength, SkyDensityScale(layer, skyUpward),
                             stepStart, stepEnd, jitter, ray, stepVariation, radiance, opticalDepth);
         }
     }
@@ -371,7 +369,7 @@ void AccumulateLayers(float4 noiseDensities, float cosToLight, float sunScale, f
         {
             FogLayer layer = LoadFogLayer(j);
             float noiseDensity = kSamplesAuthoredNoise ? dot(noiseDensities, j == int4(0, 1, 2, 3) ? 1 : 0) : 1;
-            AccumulateLayer(layer, j, noiseDensity, cosToLight, sunScale, SkyDensityScale(layer, skyMask, upward),
+            AccumulateLayer(layer, j, noiseDensity, cosToLight, marchLength, SkyDensityScale(layer, skyUpward),
                             stepStart, stepEnd, jitter, ray, stepVariation, radiance, opticalDepth);
         }
     }
@@ -409,13 +407,14 @@ float4 IntegrateFogAtDepth(float2 pixel, float depth, float jitter)
     float cosToLight = dot(DirectionToLightView(), viewDirection);
     float upward = skyMask > 0 ? abs(directionWorld.z) : max(directionWorld.z, 0);
     float riseLevelledAtHorizon = lerp(directionWorld.z, upward, horizonBlend);
-    MarchRay ray = {viewDirection, directionWorld, cameraWorld.z, riseLevelledAtHorizon, ScreenHaloShadow()};
+    float2 haloShadowAndSun = ScreenHaloShadow();
+    [flatten] if (kShadowsSunlight)
+        haloShadowAndSun = PackSunVisibility(haloShadowAndSun,
+                                             lerp(1, SampledSunVisibility(pixel), SunShadowStrength()));
+    MarchRay ray = {viewDirection, directionWorld, cameraWorld.z, riseLevelledAtHorizon, haloShadowAndSun};
     ChordCoverage lightCoverage = {0, false, 0, LocalLightCount()};
-    float4 lightDensityScales = LayerLightDensityScales(skyMask, upward);
-    float sunVisibility = 1;
-    [branch] if (kShadowsSunlight && SunShadowStrength() > 0)
-        sunVisibility = lerp(1, SampledSunVisibility(pixel), SunShadowStrength());
-    float jitterAndSun = PackJitterAndSunVisibility(jitter, sunVisibility);
+    float skyUpward = skyMask > 0 ? upward : 0;
+    float4 lightDensityScales = LayerLightDensityScales(skyUpward);
 
     float layersEnd = LayersMarchEnd();
     float3 inScatteredRadiance = 0;
@@ -431,15 +430,11 @@ float4 IntegrateFogAtDepth(float2 pixel, float depth, float jitter)
         float stepEnd = marchLength * endFraction * endFraction;
         float3 stepRadiance = 0;
         float stepOpticalDepth = 0;
-        float stepJitter = kShadowsSunlight ? UnpackJitter(jitterAndSun) : jitter;
         float4 noiseDensities =
-            LayerNoiseDensities(StepSamplePosition(ray, stepStart, stepEnd, stepJitter), stepEnd - stepStart);
-        StepVariation stepVariation = StepVariationAt(ray, stepStart, stepEnd, stepJitter);
-        float sunScale = kShadowsSunlight
-            ? StepSunVisibility(UnpackSunVisibility(jitterAndSun), 0.5 * (stepStart + stepEnd), marchLength)
-            : 1;
-        AccumulateLayers(noiseDensities, cosToLight, sunScale, skyMask, upward, stepStart, stepEnd, stepJitter, ray,
-                         stepVariation, stepRadiance, stepOpticalDepth);
+            LayerNoiseDensities(StepSamplePosition(ray, stepStart, stepEnd, jitter), stepEnd - stepStart);
+        StepVariation stepVariation = StepVariationAt(ray, stepStart, stepEnd, jitter);
+        AccumulateLayers(noiseDensities, cosToLight, marchLength, skyUpward, stepStart, stepEnd, jitter,
+                         ray, stepVariation, stepRadiance, stepOpticalDepth);
         [branch] if (kMarchesLocalLights && lightCoverage.nextEndpoint <= stepStart)
             lightCoverage = ChordCoverageFrom(lightCoverage, viewDirection, stepStart, marchLength);
         [branch] if (kMarchesLocalLights && StepMeetsLocalLights(lightCoverage, stepEnd))

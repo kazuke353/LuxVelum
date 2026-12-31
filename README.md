@@ -1827,9 +1827,9 @@ from Classic.
   walks six points along the first 800 yd of each view ray toward the light in 14 growing steps (about 1800 yd)
   against the depth buffer and counts a point as shadowed when a step crosses behind a surface; the march and the
   composites' full-resolution march scale the direct light of the steps in that range by the share that reached the
-  light (`SunShadow`). Geometry off screen or behind the camera cannot shadow, the noisy composites'
-  full-resolution march stays unshadowed and the lit composites' one does not fade the shadow out toward 800 yd
-  (ps_3_0 temp limit). The probe is unrolled without early exits: on an AMD RX 6700 XT the same probe as a loop with
+  light (`SunShadow`). Geometry off screen or behind the camera cannot shadow, and the full-resolution march of the
+  noisy and the lit composites stays unshadowed (ps_3_0 temp limit). The march carries the share in the integer part
+  of the screen halo shadow's strength, which costs it no temp register of its own. The probe is unrolled without early exits: on an AMD RX 6700 XT the same probe as a loop with
   `break`/`continue` never reported a crossing.
 - Local lighting captures the current M2 scene's point-light table. It does not create spotlight cones or local
   shadows, and coverage of WMO-only lights is unverified. A light's sphere is capped at 200 yd and its attenuation
