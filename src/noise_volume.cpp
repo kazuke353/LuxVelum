@@ -1,15 +1,15 @@
 #include "noise_volume.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <vector>
 
 namespace
 {
-constexpr uint32_t kAuthoredNoiseBaseCells = 4;
-constexpr int kAuthoredNoiseDetailLayers = 3;
-constexpr float kAuthoredNoiseDetailGain = 0.5f;
+constexpr uint32_t kAuthoredNoiseCells = 5;
+constexpr uint32_t kLatticeSeed = 0u;
 constexpr float kByteCentre = 127.5f;
 constexpr int kEdgeGradientCount = 12;
 constexpr float kEdgeGradients[kEdgeGradientCount][3] = {
@@ -29,9 +29,9 @@ BYTE DensityNoiseValue(UINT x, UINT y, UINT z)
     return static_cast<BYTE>(value >> 7);
 }
 
-uint32_t LatticeHash(uint32_t x, uint32_t y, uint32_t z, uint32_t detailLayer)
+uint32_t LatticeHash(uint32_t x, uint32_t y, uint32_t z)
 {
-    uint32_t h = (x * 0x8DA6B343u) ^ (y * 0xD8163841u) ^ (z * 0xCB1AB31Fu) ^ (detailLayer * 0x165667B1u);
+    uint32_t h = (x * 0x8DA6B343u) ^ (y * 0xD8163841u) ^ (z * 0xCB1AB31Fu) ^ kLatticeSeed;
     h ^= h >> 15;
     h *= 0x2C1B3C6Du;
     h ^= h >> 12;
@@ -45,18 +45,16 @@ float QuinticFade(float t)
     return t * t * t * (t * (t * 6.0f - 15.0f) + 10.0f);
 }
 
-constexpr uint32_t kFinestLatticePeriod = kAuthoredNoiseBaseCells << (kAuthoredNoiseDetailLayers - 1);
-
 class GradientLattice
 {
 public:
-    GradientLattice(uint32_t period, uint32_t detailLayer) : m_period(period), m_gradients(period * period * period)
+    explicit GradientLattice(uint32_t period) : m_period(period), m_gradients(period * period * period)
     {
         for (uint32_t z = 0; z < period; ++z)
             for (uint32_t y = 0; y < period; ++y)
                 for (uint32_t x = 0; x < period; ++x)
                     m_gradients[x + period * (y + period * z)] =
-                        kEdgeGradients[LatticeHash(x, y, z, detailLayer) % kEdgeGradientCount];
+                        kEdgeGradients[LatticeHash(x, y, z) % kEdgeGradientCount];
     }
 
     uint32_t Period() const { return m_period; }
@@ -99,13 +97,13 @@ struct RowGradientTerms
     float intercept = 0.0f;
 };
 
-void AddGradientNoiseRow(const GradientLattice& lattice, const std::vector<LatticeCoordinate>& coordinates, UINT y,
-                         UINT z, float amplitude, float* row)
+void GradientNoiseRow(const GradientLattice& lattice, const std::vector<LatticeCoordinate>& coordinates, UINT y,
+                      UINT z, float* row)
 {
     const uint32_t period = lattice.Period();
     const LatticeCoordinate& along = coordinates[y];
     const LatticeCoordinate& across = coordinates[z];
-    RowGradientTerms terms[kFinestLatticePeriod];
+    RowGradientTerms terms[kAuthoredNoiseCells];
     for (uint32_t corner = 0; corner < 4; ++corner)
     {
         const uint32_t stepY = corner & 1u;
@@ -128,25 +126,8 @@ void AddGradientNoiseRow(const GradientLattice& lattice, const std::vector<Latti
         const RowGradientTerms& right = terms[c.nextCell];
         const float leftValue = left.slope * c.offset + left.intercept;
         const float rightValue = right.slope * (c.offset - 1.0f) + right.intercept;
-        row[x] += amplitude * (leftValue + (rightValue - leftValue) * c.fade);
+        row[x] = leftValue + (rightValue - leftValue) * c.fade;
     }
-}
-
-std::vector<float> TileableGradientDetail()
-{
-    std::vector<float> values(kAuthoredNoiseSize * kAuthoredNoiseSize * kAuthoredNoiseSize, 0.0f);
-    float amplitude = 1.0f;
-    for (uint32_t layer = 0; layer < kAuthoredNoiseDetailLayers; ++layer)
-    {
-        const GradientLattice lattice(kAuthoredNoiseBaseCells << layer, layer);
-        const std::vector<LatticeCoordinate> coordinates = TexelLatticeCoordinates(lattice.Period());
-        for (UINT z = 0; z < kAuthoredNoiseSize; ++z)
-            for (UINT y = 0; y < kAuthoredNoiseSize; ++y)
-                AddGradientNoiseRow(lattice, coordinates, y, z, amplitude,
-                                    &values[kAuthoredNoiseSize * (y + kAuthoredNoiseSize * z)]);
-        amplitude *= kAuthoredNoiseDetailGain;
-    }
-    return values;
 }
 
 BYTE NearestByte(float nonNegative)
@@ -154,39 +135,69 @@ BYTE NearestByte(float nonNegative)
     return static_cast<BYTE>(std::clamp(static_cast<int>(nonNegative + 0.5f), 0, 255));
 }
 
-std::vector<BYTE> QuantizedAroundMedian(const std::vector<float>& values)
+std::vector<BYTE> TileableGradientNoise()
 {
-    std::vector<float> sorted = values;
-    std::nth_element(sorted.begin(), sorted.begin() + sorted.size() / 2, sorted.end());
-    const float median = sorted[sorted.size() / 2];
-    float extent = 0.0f;
-    for (float value : values)
-        extent = std::max(extent, std::fabs(value - median));
-    std::vector<BYTE> bytes(values.size());
-    for (size_t i = 0; i < values.size(); ++i)
-    {
-        const float centred = extent > 0.0f ? (values[i] - median) / extent : 0.0f;
-        bytes[i] = NearestByte(kByteCentre + kByteCentre * centred);
-    }
-    return bytes;
-}
-
-const std::vector<BYTE>& AuthoredNoiseTexels()
-{
-    static const std::vector<BYTE> texels = QuantizedAroundMedian(TileableGradientDetail());
+    const GradientLattice lattice(kAuthoredNoiseCells);
+    const std::vector<LatticeCoordinate> coordinates = TexelLatticeCoordinates(lattice.Period());
+    std::vector<BYTE> texels(kAuthoredNoiseSize * kAuthoredNoiseSize * kAuthoredNoiseSize);
+    float row[kAuthoredNoiseSize];
+    for (UINT z = 0; z < kAuthoredNoiseSize; ++z)
+        for (UINT y = 0; y < kAuthoredNoiseSize; ++y)
+        {
+            GradientNoiseRow(lattice, coordinates, y, z, row);
+            for (UINT x = 0; x < kAuthoredNoiseSize; ++x)
+                texels[x + kAuthoredNoiseSize * (y + kAuthoredNoiseSize * z)] =
+                    NearestByte(kByteCentre + kByteCentre * row[x]);
+        }
     return texels;
 }
 
-bool CreateManagedVolume(IDirect3DDevice9* device, UINT size, D3DFORMAT format, IDirect3DVolumeTexture9** texture)
+std::vector<BYTE> HalvedVolume(const std::vector<BYTE>& finer, UINT finerSize)
 {
-    return SUCCEEDED(device->CreateVolumeTexture(size, size, size, 1, 0, format, D3DPOOL_MANAGED, texture, nullptr));
+    const UINT size = finerSize / 2;
+    std::vector<BYTE> texels(size * size * size);
+    for (UINT z = 0; z < size; ++z)
+        for (UINT y = 0; y < size; ++y)
+            for (UINT x = 0; x < size; ++x)
+            {
+                float sum = 0.0f;
+                for (UINT corner = 0; corner < 8; ++corner)
+                    sum += finer[2 * x + (corner & 1u) +
+                                 finerSize * (2 * y + ((corner >> 1) & 1u) + finerSize * (2 * z + (corner >> 2)))];
+                texels[x + size * (y + size * z)] = NearestByte(sum / 8.0f);
+            }
+    return texels;
+}
+
+using MipChain = std::array<std::vector<BYTE>, kAuthoredNoiseMips>;
+
+MipChain AuthoredNoiseMipChain()
+{
+    MipChain mips;
+    mips[0] = TileableGradientNoise();
+    for (UINT level = 1; level < kAuthoredNoiseMips; ++level)
+        mips[level] = HalvedVolume(mips[level - 1], kAuthoredNoiseSize >> (level - 1));
+    return mips;
+}
+
+const MipChain& AuthoredNoiseMips()
+{
+    static const MipChain mips = AuthoredNoiseMipChain();
+    return mips;
+}
+
+bool CreateManagedVolume(IDirect3DDevice9* device, UINT size, UINT levels, D3DFORMAT format,
+                         IDirect3DVolumeTexture9** texture)
+{
+    return SUCCEEDED(
+        device->CreateVolumeTexture(size, size, size, levels, 0, format, D3DPOOL_MANAGED, texture, nullptr));
 }
 
 template <typename Texel>
-bool FillVolume(IDirect3DVolumeTexture9* texture, UINT size, Texel texel)
+bool FillVolumeLevel(IDirect3DVolumeTexture9* texture, UINT level, UINT size, Texel texel)
 {
     D3DLOCKED_BOX locked = {};
-    if (FAILED(texture->LockBox(0, &locked, nullptr, 0)))
+    if (FAILED(texture->LockBox(level, &locked, nullptr, 0)))
         return false;
     for (UINT z = 0; z < size; ++z)
         for (UINT y = 0; y < size; ++y)
@@ -195,7 +206,7 @@ bool FillVolume(IDirect3DVolumeTexture9* texture, UINT size, Texel texel)
             for (UINT x = 0; x < size; ++x)
                 texel(row, x, y, z);
         }
-    return SUCCEEDED(texture->UnlockBox(0));
+    return SUCCEEDED(texture->UnlockBox(level));
 }
 
 void WriteGreyArgb(BYTE* row, UINT x, BYTE value)
@@ -209,10 +220,10 @@ bool CreateDensityNoise(IDirect3DDevice9* device, IDirect3DVolumeTexture9** outp
     if (!device || !output || *output)
         return false;
     IDirect3DVolumeTexture9* texture = nullptr;
-    if (!CreateManagedVolume(device, kDensityNoiseSize, D3DFMT_A8R8G8B8, &texture))
+    if (!CreateManagedVolume(device, kDensityNoiseSize, 1, D3DFMT_A8R8G8B8, &texture))
         return false;
-    if (!FillVolume(texture, kDensityNoiseSize,
-                    [](BYTE* row, UINT x, UINT y, UINT z) { WriteGreyArgb(row, x, DensityNoiseValue(x, y, z)); }))
+    if (!FillVolumeLevel(texture, 0, kDensityNoiseSize,
+                         [](BYTE* row, UINT x, UINT y, UINT z) { WriteGreyArgb(row, x, DensityNoiseValue(x, y, z)); }))
     {
         texture->Release();
         return false;
@@ -223,13 +234,18 @@ bool CreateDensityNoise(IDirect3DDevice9* device, IDirect3DVolumeTexture9** outp
 
 void PrepareAuthoredNoise()
 {
-    AuthoredNoiseTexels();
+    AuthoredNoiseMips();
+}
+
+BYTE AuthoredNoiseMipTexel(UINT level, UINT x, UINT y, UINT z)
+{
+    const UINT size = kAuthoredNoiseSize >> level;
+    return AuthoredNoiseMips()[level][x % size + size * (y % size + size * (z % size))];
 }
 
 BYTE AuthoredNoiseTexel(UINT x, UINT y, UINT z)
 {
-    const UINT size = kAuthoredNoiseSize;
-    return AuthoredNoiseTexels()[x % size + size * (y % size + size * (z % size))];
+    return AuthoredNoiseMipTexel(0, x, y, z);
 }
 
 bool CreateAuthoredNoise(IDirect3DDevice9* device, IDirect3DVolumeTexture9** output)
@@ -237,14 +253,19 @@ bool CreateAuthoredNoise(IDirect3DDevice9* device, IDirect3DVolumeTexture9** out
     if (!device || !output || *output)
         return false;
     IDirect3DVolumeTexture9* texture = nullptr;
-    bool filled = false;
-    if (CreateManagedVolume(device, kAuthoredNoiseSize, D3DFMT_L8, &texture))
-        filled = FillVolume(texture, kAuthoredNoiseSize,
-                            [](BYTE* row, UINT x, UINT y, UINT z) { row[x] = AuthoredNoiseTexel(x, y, z); });
-    else if (CreateManagedVolume(device, kAuthoredNoiseSize, D3DFMT_A8R8G8B8, &texture))
-        filled = FillVolume(texture, kAuthoredNoiseSize, [](BYTE* row, UINT x, UINT y, UINT z) {
-            WriteGreyArgb(row, x, AuthoredNoiseTexel(x, y, z));
-        });
+    const bool compact =
+        CreateManagedVolume(device, kAuthoredNoiseSize, kAuthoredNoiseMips, D3DFMT_L8, &texture);
+    bool filled = compact || CreateManagedVolume(device, kAuthoredNoiseSize, kAuthoredNoiseMips, D3DFMT_A8R8G8B8,
+                                                 &texture);
+    for (UINT level = 0; filled && level < kAuthoredNoiseMips; ++level)
+        filled = FillVolumeLevel(texture, level, kAuthoredNoiseSize >> level,
+                                 [compact, level](BYTE* row, UINT x, UINT y, UINT z) {
+                                     const BYTE value = AuthoredNoiseMipTexel(level, x, y, z);
+                                     if (compact)
+                                         row[x] = value;
+                                     else
+                                         WriteGreyArgb(row, x, value);
+                                 });
     if (!filled)
     {
         if (texture)

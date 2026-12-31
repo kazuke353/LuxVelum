@@ -1,20 +1,20 @@
-## What's new in v1.1.0
+## What's new in v1.6.0
 
-- **Clearer water reflections.** Reflections no longer break into noisy specks on wavy water. The waves now bend the
-  reflections less than they bend the surface, so piers, lamps and cliffs reflect as steady streaks. The new
-  *Reflection waviness* setting (`WaterReflectionWaviness`, 0.35) sets how much: 0 is a mirror, 1 is the old look.
-  It leaves the waves themselves alone; *Waves* still sets those.
-- **No more cyan patches in the water.** Under piers and behind posts, where the screen holds nothing to reflect,
-  the water used to show a sky colour. It now reflects the wood and stone around it, and reflections fade softly at
-  the screen's edges instead of switching on and off as the camera moves.
-- **No ghosting at the screen's sides.** Objects at the left and right edges of the screen no longer leave a ghost in
-  the water while the camera turns.
-- **Fog density per zone.** Next to the sun and moon halos, *Fog density here* in the settings window scales the fog
-  of the zone you stand in. 42 zones ship tuned in `Data\Luxvelum\zones.ini`, among them a lighter haze in the
-  Barrens and Durotar and a thicker one in Elwynn Forest. Your own values go to `WTF\Luxvelum-zones.ini`.
-- **Moon highlight on the water.** *Moon highlight* (`WaterMoonGlint`, 6) sets the moon's reflection on water on its
-  own, so lakes catch moonlight at night without changing the sun's highlight by day.
-- **Settings.** The shipped `Luxvelum.ini` carries the new options. Copy your own changes into it if you keep a
-  backup of the previous one.
+- **Drifting fog moves as it should.** Fog that drifts in patches, such as the ground fog of the Plaguelands and most
+  storms, used patches many times too large that barely moved. They now have the size and speed of WoW Forever's.
+- **Softer zone borders.** The fog and light of a zone now begin to change before you cross its border and settle after
+  it, instead of only once you are inside.
+- **Flowing rivers.** The rivers of Kalimdor and the Eastern Kingdoms flow downstream, rougher and foaming where they
+  run fast.
+- **White foam.** Foam in sunlight is white again instead of taking the tan colour of the sun, as in Westfall.
+- **Separate foam for rivers.** Sea foam and river foam now have their own sliders.
+- **Water by region.** Lakes, rivers and swamps of Kalimdor and the Eastern Kingdoms take the colours, clarity, waves
+  and reflections that WoW Forever gives each place, and all water uses its newer values.
+- **Foam at the shore.** Foam gathers against the ground, rocks and piers and no longer outlines reeds and grass that
+  stand in the water.
+- **Swamps.** Algae, duckweed and lily pads float on the water of swamps, and muddy lakes have muddy foam.
+- **Under water by zone.** Under water, each zone now has the water colour and visibility WoW Forever gives it, changing
+  with the time of day: green in Loch Modan, teal in the Wetlands, brown in the Swamp of Sorrows. The screen blur is
+  gone, and rain and snow stay above the surface. New settings: density, brightness and sun under water.
 
-All of the above was tested in game on the owner's client (RTX 4060, DXVK 3.1.1, Project Reforged patches).
+Tested in game by the owner on 2026-12-27 (Windows, DXVK).

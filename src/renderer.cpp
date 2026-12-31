@@ -42,6 +42,7 @@
 #include "ps_noisy_split_composite_mid.h"
 #include "ps_probe.h"
 #include "ps_ray_blur.h"
+#include "ps_depth_snapshot.h"
 #include "ps_ray_composite.h"
 #include "ps_ray_mask.h"
 #include "ps_ray_shafts.h"
@@ -52,6 +53,7 @@
 #include "ps_temporal.h"
 #include "ps_sun_shadow.h"
 #include "ps_history_depth.h"
+#include "ps_halo_shadow.h"
 #include "vs_fullscreen.h"
 
 #include <algorithm>
@@ -63,6 +65,7 @@
 
 namespace
 {
+constexpr float kOffScreenCelestialPixel = 1.0e6f;
 constexpr UINT kPixelConstants = 103;
 constexpr UINT kSampleSideRegister = 99;
 constexpr int kQualityLevels = 3;
@@ -71,6 +74,7 @@ constexpr DWORD kUnmarkedSamples = 0;
 constexpr DWORD kNearSamples = 1;
 constexpr DWORD kFarSamples = ~kUnmarkedSamples & kAllStencilBits;
 constexpr DWORD kStages = 12;
+constexpr DWORD kScreenHaloShadowStage = 5;
 constexpr UINT kLayerNoiseRegister = 36;
 constexpr DWORD kAuthoredNoiseStage = 10;
 constexpr DWORD kSunShadowStage = 11;
@@ -296,11 +300,11 @@ void LogAuthoredExtras(const AuthoredFog& fog, const FogParams& drawn, const Con
 {
     const float* curve = fog.gradingCurve;
     VF_LOG_INFO("  Classic glow %.2f%s at coverage %.2f, grading curve%s at inputs %d/31 %d/31 %d/31: %.3f %.3f "
-                "%.3f (ForeverGlow %d, ColorGrading %.2f)",
+                "%.3f (ColorGrading %.2f)",
                 fog.glow, fog.hasGlow ? "" : " (no glow data)", fog.coverage,
                 fog.hasGradingCurve ? "" : " (no graded light)", kLoggedGradingInputs[0], kLoggedGradingInputs[1],
                 kLoggedGradingInputs[2], curve[kLoggedGradingInputs[0]], curve[kLoggedGradingInputs[1]],
-                curve[kLoggedGradingInputs[2]], cfg.foreverGlow, cfg.colorGrading);
+                curve[kLoggedGradingInputs[2]], cfg.colorGrading);
     for (int i = 0; i < std::min(fog.layerCount, kSceneLayers); ++i)
     {
         const AuthoredNoise& n = fog.layers[i].noise;
@@ -523,8 +527,16 @@ Renderer::~Renderer()
     ReleaseAll();
 }
 
+void Renderer::ReleaseHaloShadow()
+{
+    SafeRelease(m_haloShadow[0]);
+    SafeRelease(m_haloShadow[1]);
+    m_haloShadowHistory.Forget();
+}
+
 void Renderer::ReleaseDefaultPool()
 {
+    ReleaseHaloShadow();
     SafeRelease(m_marchTarget);
     SafeRelease(m_sunShadowTarget);
     SafeRelease(m_history[0]);
@@ -535,6 +547,9 @@ void Renderer::ReleaseDefaultPool()
     SafeRelease(m_raysOpenWithoutTheCharacter[0]);
     SafeRelease(m_raysOpenWithoutTheCharacter[1]);
     SafeRelease(m_raySource);
+    SafeRelease(m_rayDepthSnapshot);
+    m_rayDepthSnapshotW = m_rayDepthSnapshotH = 0;
+    m_raySourceBeforeTheCharacter = false;
     SafeRelease(m_sceneCopy);
     SafeRelease(m_localLightData);
     SafeRelease(m_densityNoise);
@@ -544,6 +559,7 @@ void Renderer::ReleaseDefaultPool()
     SafeRelease(m_probeReadback);
     SafeRelease(m_probeCopied);
     m_gpuTimer.Release();
+    m_raySourceTimer.Release();
     m_lateGodRays = {};
     SafeRelease(m_state);
     m_lowW = m_lowH = m_rayW = m_rayH = 0;
@@ -574,6 +590,7 @@ void Renderer::ReleaseAll()
     SafeRelease(m_temporal);
     SafeRelease(m_sunShadow);
     SafeRelease(m_historyDepthShader);
+    SafeRelease(m_haloShadowShader);
     for (auto*& ps : m_composite)
         SafeRelease(ps);
     for (auto*& ps : m_noisyComposite)
@@ -588,6 +605,7 @@ void Renderer::ReleaseAll()
     SafeRelease(m_rayBlur);
     SafeRelease(m_rayShafts);
     SafeRelease(m_rayComposite);
+    SafeRelease(m_depthSnapshot);
     SafeRelease(m_probe);
     SafeRelease(m_decl);
 }
@@ -725,6 +743,7 @@ bool Renderer::EnsureShaders(IDirect3DDevice9* dev)
         {"ps_temporal", g_ps_temporal, &m_temporal},
         {"ps_sun_shadow", g_ps_sun_shadow, &m_sunShadow},
         {"ps_history_depth", g_ps_history_depth, &m_historyDepthShader},
+        {"ps_halo_shadow", g_ps_halo_shadow, &m_haloShadowShader},
         {"ps_composite_low", g_ps_composite_low, &m_composite[0]},
         {"ps_composite_mid", g_ps_composite_mid, &m_composite[1]},
         {"ps_composite_high", g_ps_composite_high, &m_composite[2]},
@@ -741,6 +760,7 @@ bool Renderer::EnsureShaders(IDirect3DDevice9* dev)
         {"ps_ray_blur", g_ps_ray_blur, &m_rayBlur},
         {"ps_ray_shafts", g_ps_ray_shafts, &m_rayShafts},
         {"ps_ray_composite", g_ps_ray_composite, &m_rayComposite},
+        {"ps_depth_snapshot", g_ps_depth_snapshot, &m_depthSnapshot},
     };
     static const D3DVERTEXELEMENT9 kElements[] = {
         {0, 0, D3DDECLTYPE_FLOAT4, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_POSITION, 0},
@@ -952,6 +972,7 @@ bool Renderer::EnsureTargets(IDirect3DDevice9* dev, UINT lowW, UINT lowH, UINT r
     SafeRelease(m_raysOpenWithoutTheCharacter[0]);
     SafeRelease(m_raysOpenWithoutTheCharacter[1]);
     SafeRelease(m_raySource);
+    m_raySourceBeforeTheCharacter = false;
     m_historyValid = false;
 
     D3DFORMAT fogFormat = D3DFMT_A16B16G16R16F;
@@ -1207,6 +1228,7 @@ void Renderer::UploadLayerNoise(IDirect3DDevice9* dev, const FogParams& fog, con
     dev->SetPixelShaderConstantF(kLayerNoiseRegister, &registers[0].octaveOffsetAndInverseTile[0][0],
                                  4 * kSceneLayers);
     BindWrappedVolume(dev, kAuthoredNoiseStage, m_authoredNoise);
+    dev->SetSamplerState(kAuthoredNoiseStage, D3DSAMP_MIPFILTER, D3DTEXF_LINEAR);
 }
 
 IDirect3DTexture9* Renderer::FilterWithHistory(IDirect3DDevice9* dev, IDirect3DTexture9* depthTexture,
@@ -1233,6 +1255,41 @@ IDirect3DTexture9* Renderer::FilterWithHistory(IDirect3DDevice9* dev, IDirect3DT
     DrawFullscreenTriangle(dev);
     m_historyIndex = write;
     return m_history[write];
+}
+
+IDirect3DTexture9* Renderer::DrawScreenHaloShadow(IDirect3DDevice9* dev, IDirect3DTexture9* depthTexture,
+                                                 const FrameInputs& in, const LightOnScreen& light, long long now)
+{
+    if (!(m_haloShadow[0] && m_haloShadow[1]) &&
+        !(CreateTarget(dev, 1, 1, D3DFMT_A16B16G16R16F, &m_haloShadow[0]) &&
+          CreateTarget(dev, 1, 1, D3DFMT_A16B16G16R16F, &m_haloShadow[1])))
+    {
+        ReleaseHaloShadow();
+        return nullptr;
+    }
+    const double seconds = TickSeconds(now);
+    const D3DVIEWPORT9& vp = in.viewport;
+    const bool onScreen = light.inFront && light.pixel[0] >= static_cast<float>(vp.X) &&
+                          light.pixel[1] >= static_cast<float>(vp.Y) &&
+                          light.pixel[0] <= static_cast<float>(vp.X + vp.Width) &&
+                          light.pixel[1] <= static_cast<float>(vp.Y + vp.Height);
+    const bool continues = m_haloShadowHistory.Continues(seconds, in.lightIsMoon, in.mapId);
+    const Float4 celestial = {onScreen ? light.pixel[0] : -kOffScreenCelestialPixel,
+                              onScreen ? light.pixel[1] : -kOffScreenCelestialPixel,
+                              m_haloShadowHistory.ObservationWeight(seconds, in.lightIsMoon, in.mapId, onScreen),
+                              0.0f};
+    const int write = m_haloShadowIndex ^ 1;
+    BindTexture(dev, kScreenHaloShadowStage, nullptr, false);
+    SetTarget(dev, m_haloShadow[write]);
+    dev->SetPixelShader(m_haloShadowShader);
+    dev->SetPixelShaderConstantF(9, &celestial.x, 1);
+    BindTexture(dev, 0, depthTexture, false);
+    BindTexture(dev, 1, continues ? m_haloShadow[m_haloShadowIndex] : nullptr, false);
+    DrawFullscreenTriangle(dev);
+    BindTexture(dev, 1, nullptr, false);
+    m_haloShadowIndex = write;
+    m_haloShadowHistory.Drawn(seconds, in.lightIsMoon, in.mapId);
+    return m_haloShadow[write];
 }
 
 static float StockFogOpacityAt(const StockFogFit& fit, float depth)
@@ -1277,12 +1334,17 @@ void Renderer::LogFrameSummary(IDirect3DDevice9* dev, long long now, const Frame
     const float projectionNear = -proj[14] / (1.0f + proj[10]);
     const float projectionFar = proj[14] / (1.0f - proj[10]);
     char gpuTime[96] = {};
+    char raySourceTime[96] = {};
     if (LogEnabled(LogLevel::Info))
+    {
         DescribeGpuTime(m_gpuTimer, dev, gpuTime, sizeof(gpuTime));
+        DescribeGpuTime(m_raySourceTimer, dev, raySourceTime, sizeof(raySourceTime));
+    }
     VF_LOG_INFO("frame %u: viewport %lu,%lu %lux%lu of %ux%u depth %.4f..%.4f; near %.3f far %.1f (farclip %.1f) "
-                "maxdist %.0f%s%s",
+                "maxdist %.0f%s%s%s%s",
                 m_frame, vp.X, vp.Y, vp.Width, vp.Height, depthDesc.Width, depthDesc.Height, vp.MinZ, vp.MaxZ,
-                projectionNear, projectionFar, in.farClip, fog.maxDistance, gpuTime[0] ? ", " : "", gpuTime);
+                projectionNear, projectionFar, in.farClip, fog.maxDistance, gpuTime[0] ? ", " : "", gpuTime,
+                raySourceTime[0] ? ", " : "", raySourceTime);
     VF_LOG_INFO("  camera (%.2f %.2f %.2f) inverse-view origin (%.2f %.2f %.2f) target (%.2f %.2f %.2f) focus "
                 "(%.2f %.2f %.2f)",
                 in.camPos[0], in.camPos[1], in.camPos[2], viewToWorld[12], viewToWorld[13], viewToWorld[14],
@@ -1453,11 +1515,80 @@ bool Renderer::CopySceneForGodRays(IDirect3DDevice9* dev, IDirect3DSurface9* tar
     return false;
 }
 
+bool Renderer::EnsureRayDepthSnapshot(IDirect3DDevice9* dev, UINT w, UINT h)
+{
+    if (m_rayDepthSnapshot && m_rayDepthSnapshotW == w && m_rayDepthSnapshotH == h)
+        return true;
+    SafeRelease(m_rayDepthSnapshot);
+    m_rayDepthSnapshotW = m_rayDepthSnapshotH = 0;
+    if (!CreateTarget(dev, w, h, D3DFMT_R32F, &m_rayDepthSnapshot))
+        return false;
+    m_rayDepthSnapshotW = w;
+    m_rayDepthSnapshotH = h;
+    VF_LOG_INFO("god rays: %ux%u r32f depth taken before the own character is drawn", w, h);
+    return true;
+}
+
+bool Renderer::SnapshotForGodRays(IDirect3DDevice9* dev, const SceneDepth& depth, IDirect3DSurface9* target,
+                                  const D3DSURFACE_DESC& depthDesc)
+{
+    D3DVIEWPORT9 vp = {};
+    dev->GetViewport(&vp);
+    if (!EnsureRayDepthSnapshot(dev, depthDesc.Width, depthDesc.Height))
+        return Skip("no depth target for the god rays before the own character");
+    if (!depth.Refresh(dev))
+        return Skip("multisampled depth copy failed");
+    if (!CopySceneForGodRays(dev, target, vp))
+        return Skip("the scene copy for the god rays failed");
+    PrepareFullscreenPasses(dev);
+    SetTarget(dev, m_rayDepthSnapshot);
+    SetSecondTarget(dev, nullptr);
+    dev->SetPixelShader(m_depthSnapshot);
+    const Float4 depthTexel = {1.0f / depthDesc.Width, 1.0f / depthDesc.Height, 0.0f, 0.0f};
+    dev->SetPixelShaderConstantF(0, &depthTexel.x, 1);
+    BindTexture(dev, 0, depth.texture, false);
+    DrawFullscreenTriangle(dev);
+    m_raySourceBeforeTheCharacter = true;
+    m_raySourceBeforeTheCharacterViewport = vp;
+    return true;
+}
+
+bool Renderer::TakeGodRaySourceBeforeTheCharacter(IDirect3DDevice9* dev, const SceneDepth& depth)
+{
+    m_skip = "";
+    m_raySourceBeforeTheCharacter = false;
+    if (dev->TestCooperativeLevel() != D3D_OK)
+        return Skip("device not ready");
+    if (!m_raySource || !m_depthSnapshot || !m_state)
+        return Skip("god ray targets unavailable");
+    if (LogEnabled(LogLevel::Info))
+        m_raySourceTimer.Begin(dev);
+    const bool taken =
+        WithClientStateSaved(dev, depth, [&](IDirect3DSurface9* target, const D3DSURFACE_DESC& depthDesc) {
+            return SnapshotForGodRays(dev, depth, target, depthDesc);
+        });
+    if (taken)
+        m_raySourceTimer.End();
+    else
+        m_raySourceTimer.Cancel();
+    return taken;
+}
+
+bool Renderer::RaySourceBeforeTheCharacterFits(const D3DVIEWPORT9& vp) const
+{
+    const D3DVIEWPORT9& taken = m_raySourceBeforeTheCharacterViewport;
+    return m_raySourceBeforeTheCharacter && m_rayDepthSnapshot && taken.X == vp.X && taken.Y == vp.Y &&
+           taken.Width == vp.Width && taken.Height == vp.Height;
+}
+
 void Renderer::DrawGodRayMask(IDirect3DDevice9* dev, IDirect3DTexture9* depthTexture, const GodRayFrame& rays)
 {
     const D3DVIEWPORT9& vp = rays.viewport;
     IDirect3DTexture9* const* openWithoutTheCharacter =
         m_raysOpenWithoutTheCharacter[0] ? m_raysOpenWithoutTheCharacter : m_rays;
+    const bool estimatesTheSkyBehindTheCharacter = m_raysOpenWithoutTheCharacter[0] && !rays.sourceBeforeTheCharacter;
+    const float keepsTheCharacterApart = estimatesTheSkyBehindTheCharacter ? 1.0f : 0.0f;
+    IDirect3DTexture9* const maskDepth = rays.sourceBeforeTheCharacter ? m_rayDepthSnapshot : depthTexture;
     SetTarget(dev, m_rays[1]);
     SetSecondTarget(dev, m_raysOpenWithoutTheCharacter[1]);
     dev->SetRenderState(D3DRS_COLORWRITEENABLE1, 0xF);
@@ -1465,13 +1596,13 @@ void Renderer::DrawGodRayMask(IDirect3DDevice9* dev, IDirect3DTexture9* depthTex
     const CharacterMask character = MaskTheCharacter(rays.character);
     const Float4 mask[5] = {
         {rays.toLightInView[0], rays.toLightInView[1], rays.toLightInView[2], kRayFalloff},
-        {0.0f, kRayThreshold, 1.0f / m_rayW, 1.0f / m_rayH},
+        {keepsTheCharacterApart, kRayThreshold, 1.0f / m_rayW, 1.0f / m_rayH},
         character.box,
         character.focus,
         character.heights,
     };
     dev->SetPixelShaderConstantF(9, &mask[0].x, 5);
-    BindTexture(dev, 0, depthTexture, false);
+    BindTexture(dev, 0, maskDepth, false);
     BindTexture(dev, 1, m_raySource, true);
     DrawFullscreenTriangle(dev);
 
@@ -1500,7 +1631,7 @@ void Renderer::DrawGodRayMask(IDirect3DDevice9* dev, IDirect3DTexture9* depthTex
     SetTarget(dev, m_rays[kShaftRays]);
     dev->SetPixelShader(m_rayShafts);
     const Float4 shafts[2] = {
-        {sunUv[0] * m_rayW, sunUv[1] * m_rayH, 0.0f, 0.0f},
+        {sunUv[0] * m_rayW, sunUv[1] * m_rayH, keepsTheCharacterApart, 0.0f},
         {static_cast<float>(m_rayW), static_cast<float>(m_rayH), 1.0f / m_rayW, 1.0f / m_rayH},
     };
     dev->SetPixelShaderConstantF(9, &shafts[0].x, 2);
@@ -1642,6 +1773,8 @@ bool Renderer::RenderPasses(IDirect3DDevice9* dev, const SceneDepth& depth, IDir
     PrepareFullscreenPasses(dev);
     dev->SetPixelShaderConstantF(0, &common[0][0], 9);
 
+    IDirect3DTexture9* const screenHaloShadow =
+        DrawScreenHaloShadow(dev, depthTexture, in, celestialOnScreen, now);
     const Float4 celestialLight = {toLightInView[0], toLightInView[1], toLightInView[2], fog.lightAboveHorizon};
     const Float4 march = {cfg.temporal > 0.0f ? 1.0f : 0.0f, fog.maxDistance, fog.horizonStart, fog.farClip};
     const Float4 sunShadow = {cfg.sunShadow, 0.0f, 0.0f, 0.0f};
@@ -1656,6 +1789,7 @@ bool Renderer::RenderPasses(IDirect3DDevice9* dev, const SceneDepth& depth, IDir
     dev->SetPixelShaderConstantF(79, &haloShadow[0].x, 2);
     DrawSunShadow(dev, depthTexture, cfg.sunShadow > 0.0f);
     SetTarget(dev, m_marchTarget);
+    BindTexture(dev, kScreenHaloShadowStage, screenHaloShadow, false);
     static_assert(sizeof(FogLayer) == 6 * sizeof(Float4), "FogLayer is six shader registers");
     dev->SetPixelShaderConstantF(12, &fog.layers[0].start, 6 * kFogLayers);
     uint32_t pointLightCount = cfg.localLights ? std::min(in.localLights.pointLightCount, kMaxLocalPointLights) : 0;
@@ -1723,7 +1857,9 @@ bool Renderer::RenderPasses(IDirect3DDevice9* dev, const SceneDepth& depth, IDir
     IDirect3DTexture9* const fogResult =
         temporalFiltering ? FilterWithHistory(dev, depthTexture, reproj, historyValid, cfg.temporal) : m_marchTarget;
 
-    const bool raysCopied = rays && CopySceneForGodRays(dev, target, vp);
+    godRays.sourceBeforeTheCharacter = rays && RaySourceBeforeTheCharacterFits(vp);
+    m_raySourceBeforeTheCharacter = false;
+    const bool raysCopied = rays && (godRays.sourceBeforeTheCharacter || CopySceneForGodRays(dev, target, vp));
     const bool raysAfterWorld = raysCopied && pass == FogPass::BeforeTransparents;
     const bool raysNow = raysCopied && !raysAfterWorld;
     if (raysNow)

@@ -9,6 +9,8 @@ static const int kOctave0Register = 0;
 static const int kOctave1Register = 1;
 static const int kFadeRegister = 2;
 static const int kOctaveWeightRegister = 3;
+static const float kNoiseVolumeTexels = 64;
+static const float kNoiseFootprintPerStep = 0.5;
 static const float kNoiseCurveContrast = 20;
 static const float kNoiseCurvePivot = 0.5;
 static const float kNoiseCurveShape = (kNoiseCurveContrast - 1) / (2 - kNoiseCurveContrast);
@@ -39,18 +41,19 @@ bool AnyLayerNoise()
                       cLayerNoise[2 * kRegistersPerLayerNoise + kFadeRegister].a) > 0);
 }
 
-float NoiseOctaveSample(int layer, int octaveRegister, float3 worldPosition)
+float NoiseOctaveSample(int layer, int octaveRegister, float3 worldPosition, float stepLength)
 {
     float4 octave = LayerNoiseRegister(layer, octaveRegister);
     float3 tileCoordinate = frac((worldPosition - octave.xyz) * octave.w);
-    return tex3Dlod(sAuthoredNoise, float4(tileCoordinate, 0)).r;
+    float texelsInFootprint = kNoiseFootprintPerStep * stepLength * octave.w * kNoiseVolumeTexels;
+    return tex3Dlod(sAuthoredNoise, float4(tileCoordinate, log2(max(texelsInFootprint, 1)))).r;
 }
 
-float LayerNoiseSample(int layer, float3 worldPosition)
+float LayerNoiseSample(int layer, float3 worldPosition, float stepLength)
 {
     float2 weights = LayerNoiseRegister(layer, kOctaveWeightRegister).xy;
-    return weights.x * NoiseOctaveSample(layer, kOctave0Register, worldPosition) +
-           weights.y * NoiseOctaveSample(layer, kOctave1Register, worldPosition);
+    return weights.x * NoiseOctaveSample(layer, kOctave0Register, worldPosition, stepLength) +
+           weights.y * NoiseOctaveSample(layer, kOctave1Register, worldPosition, stepLength);
 }
 
 float NoiseCurveBelowPivot(float x)
@@ -65,12 +68,13 @@ float NoiseDensityCurve(float x)
     return x < kNoiseCurvePivot ? curve : 1 - curve;
 }
 
-float LayerNoiseDensity(int layer, float3 worldPosition)
+float LayerNoiseDensity(int layer, float3 worldPosition, float stepLength)
 {
-    return lerp(1, NoiseDensityCurve(saturate(LayerNoiseSample(layer, worldPosition))), LayerNoiseAlpha(layer));
+    float noise = LayerNoiseSample(layer, worldPosition, stepLength);
+    return lerp(1, NoiseDensityCurve(saturate(noise)), LayerNoiseAlpha(layer));
 }
 
-float4 LayerNoiseDensities(float3 worldPosition)
+float4 LayerNoiseDensities(float3 worldPosition, float stepLength)
 {
     float4 densities = 1;
     [branch] if (!kSamplesAuthoredNoise || !AnyLayerNoise())
@@ -78,7 +82,7 @@ float4 LayerNoiseDensities(float3 worldPosition)
     [loop] for (int layer = 0; layer < kNoisyLayers; ++layer)
     {
         [branch] if (LayerNoiseAlpha(layer) > 0)
-            densities = layer == int4(0, 1, 2, 3) ? LayerNoiseDensity(layer, worldPosition) : densities;
+            densities = layer == int4(0, 1, 2, 3) ? LayerNoiseDensity(layer, worldPosition, stepLength) : densities;
     }
     return densities;
 }

@@ -37,8 +37,6 @@ constexpr float kClassicUnits = 0.01f;
 constexpr int kClassicHazeLayer = 0;
 constexpr int kClassicFarWallLayer = 1;
 constexpr float kFogRangeMargin = 300.0f;
-constexpr uint32_t kFlagShadowed = 0x1;
-constexpr uint32_t kFlagRelativeHeights = 0x2;
 
 constexpr float kDerivedLayerLimit = 1500.0f;
 
@@ -208,7 +206,7 @@ void AuthoredLayers(const AuthoredFog& fog, const Config& cfg, const FogParams& 
         const AuthoredLayer& a = fog.layers[i];
         noise[i] = AuthoredLayerNoise(a.noise, cfg, p.linear);
         l.densityVariation = 1.0f - noise[i].alpha;
-        const float heightBase = a.flags & kFlagRelativeHeights ? p.referenceZ : 0.0f;
+        const float heightBase = a.relativeHeights * p.referenceZ;
         l.start = std::clamp(a.start, 0.0f, std::max(p.maxDistance - kFogRangeMargin, 0.0f));
         l.density = a.density * kClassicUnits * cfg.density * ClassicLayerSetting(i, cfg);
         l.g = std::clamp(a.g, -0.99f, 0.99f);
@@ -223,7 +221,7 @@ void AuthoredLayers(const AuthoredFog& fog, const Config& cfg, const FogParams& 
         l.lowerFalloff = a.lowerDensity > 0.0f ? a.lowerDensity * kClassicUnits : 0.0f;
         Scale(a.shadowEmissive, cfg.ambient, l.shadowEmissive);
         l.shadowDensity = a.shadowMultiplier;
-        l.shadowed = a.flags & kFlagShadowed ? 1.0f : 0.0f;
+        l.shadowed = a.shadowed;
         l.skyFalloff = ClearSkyFalloff(a.clearSky);
         Encode(l.emissive, p.linear);
         Encode(l.diffuse, p.linear);

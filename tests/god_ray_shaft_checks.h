@@ -35,6 +35,8 @@ constexpr float kNearTrunksBesideTheCharacter = 4.0f;
 constexpr int kNearTrunksPerSide = 5;
 constexpr float kNearShaftRowBelowTheSun = 100.0f;
 constexpr float kMinNearShaftShare = 0.75f;
+constexpr float kSunBehindTheShoulders = 1.6f;
+constexpr float kCharacterEdgeMargin = 2.0f;
 
 struct CharacterPart
 {
@@ -119,12 +121,13 @@ Vec3 RightOfTheSun(const SunView& v)
     return Norm(Cross(AheadToTheSun(v), {0.0f, 0.0f, 1.0f}));
 }
 
-Character CharacterBelowTheSun(const SunView& v, float besideTheSun, float distance = kCharacterDistance)
+Character CharacterBelowTheSun(const SunView& v, float besideTheSun, float distance = kCharacterDistance,
+                               float feetBelowTheEye = kCharacterFeetBelowTheEye)
 {
     const Vec3 ahead = AheadToTheSun(v);
     const Vec3 right = RightOfTheSun(v);
     Character character;
-    character.feet = Add(Add(v.eye, {ahead.x * distance, ahead.y * distance, -kCharacterFeetBelowTheEye}),
+    character.feet = Add(Add(v.eye, {ahead.x * distance, ahead.y * distance, -feetBelowTheEye}),
                          {right.x * besideTheSun, right.y * besideTheSun, 0.0f});
     character.rawDepth = RawDepthAtViewDistance(v.proj, OnTheWorldViewport(v, character.feet).viewZ);
     for (size_t i = 0; i < kCharacterPartCount; ++i)
@@ -251,8 +254,14 @@ void DrawSky(Harness& h, const SunView& v, Sky sky)
     h.dev->SetRenderState(D3DRS_ZFUNC, depthTest);
 }
 
+enum class RaySource
+{
+    AfterTheWorld,
+    BeforeTheCharacter,
+};
+
 Image Render(Harness& h, const SunView& v, float godRays, Occluders occluders, Sky sky = Sky::Clear,
-             const Character* character = nullptr)
+             const Character* character = nullptr, RaySource source = RaySource::AfterTheWorld)
 {
     Config cfg;
     cfg.temporal = 0.0f;
@@ -266,9 +275,14 @@ Image Render(Harness& h, const SunView& v, float godRays, Occluders occluders, S
         h.BeginFrame();
         h.DrawScene(v.eye, v.view, v.proj, kWorld);
         DrawSky(h, v, sky);
+        DrawOccluders(h, v, occluders, trunkDepth);
+        if (character && source == RaySource::BeforeTheCharacter)
+        {
+            h.dev->SetViewport(&kWorld);
+            vf_test_take_ray_source_before_the_character();
+        }
         if (character)
             DrawCharacter(h, *character);
-        DrawOccluders(h, v, occluders, trunkDepth);
         FrameInputs in = v.in;
         if (character)
         {
@@ -484,5 +498,97 @@ void CheckTrunksBesideTheOwnCharacterKeepTheirShafts(Harness& h, const std::wstr
     Check(withContrast >= kMinShaftContrast && withContrast >= kMinNearShaftShare * withoutContrast &&
               with.dimmest >= -kMaxShaftDarkening,
           "trunks a few yards beside the character the camera follows, at its distance, keep their god-ray shafts");
+}
+
+Character CharacterInFrontOfTheSun(const SunView& v)
+{
+    const float sunAboveTheEye =
+        kCharacterDistance * v.in.toLight[2] / std::hypot(v.in.toLight[0], v.in.toLight[1]);
+    return CharacterBelowTheSun(v, 0.0f, kCharacterDistance, kSunBehindTheShoulders - sunAboveTheEye);
+}
+
+void CheckTheOwnCharacterInFrontOfTheSunCastsNoShafts(Harness& h, const std::wstring& outDir)
+{
+    Config saved;
+    vf_test_get_config(&saved);
+    const SunView v;
+    const Character inFront = CharacterInFrontOfTheSun(v);
+    const Image overTheSun[2] = {Render(h, v, kStrengths[0], Occluders::None, Sky::Clear, &inFront),
+                                 Render(h, v, kStrengths[2], Occluders::None, Sky::Clear, &inFront)};
+    vf_test_set_config(&saved);
+    SavePng(outDir + L"\\god-rays-character-over-the-sun-4.png", overTheSun[1].w, overTheSun[1].h,
+            overTheSun[1].bgra);
+    const Change around = Compare(overTheSun[0], overTheSun[1]);
+    const bool covered = inFront.Covers(v.sunX, v.sunY);
+    std::printf("     god rays 4 with the sun behind the own character's shoulders (%s): the open sky around it "
+                "changes by %.2f/255 on average, at most %d/255\n",
+                covered ? "covered" : "not covered", around.mean * 255.0, around.largest);
+    Check(covered && around.mean <= kOpenSkyMeanLimit && around.largest <= kOpenSkyLargestLimit,
+          "the character the camera follows casts no god-ray shafts with the sun right behind it, so the rays do not "
+          "seem to come out of it");
+}
+
+bool NearTheCharacter(const Character& character, float x, float y)
+{
+    for (const ScreenBox& part : character.parts)
+        if (x >= part.x0 - kCharacterEdgeMargin && x < part.x1 + kCharacterEdgeMargin &&
+            y >= part.y0 - kCharacterEdgeMargin && y < part.y1 + kCharacterEdgeMargin)
+            return true;
+    return false;
+}
+
+Change RaysChangedAwayFromTheCharacter(const Character& character, const Image& withoutBase,
+                                       const Image& withoutRays, const Image& withBase, const Image& withRays)
+{
+    Change change;
+    double pixels = 0;
+    for (UINT y = 0; y < kWorld.Height; ++y)
+        for (UINT x = 0; x < kWorld.Width; ++x)
+        {
+            if (NearTheCharacter(character, x + 0.5f, y + 0.5f))
+                continue;
+            ++pixels;
+            for (int channel = 0; channel < 3; ++channel)
+            {
+                const int without = withoutRays.At(x, y)[channel] - withoutBase.At(x, y)[channel];
+                const int with = withRays.At(x, y)[channel] - withBase.At(x, y)[channel];
+                change.mean += std::abs(with - without);
+                change.largest = (std::max)(change.largest, std::abs(with - without));
+                change.darkest = (std::min)(change.darkest, with - without);
+            }
+        }
+    change.mean /= 255.0 * 3.0 * (std::max)(pixels, 1.0);
+    return change;
+}
+
+void CheckTheRaySourceTakenBeforeTheCharacterKeepsTheShaftsBehindIt(Harness& h, const std::wstring& outDir)
+{
+    Config saved;
+    vf_test_get_config(&saved);
+    const SunView v;
+    const Character inFront = CharacterInFrontOfTheSun(v);
+    const Image without[2] = {Render(h, v, kStrengths[0], Occluders::Trunks),
+                              Render(h, v, kStrengths[2], Occluders::Trunks)};
+    const Image taken[2] = {
+        Render(h, v, kStrengths[0], Occluders::Trunks, Sky::Clear, &inFront, RaySource::BeforeTheCharacter),
+        Render(h, v, kStrengths[2], Occluders::Trunks, Sky::Clear, &inFront, RaySource::BeforeTheCharacter)};
+    const Image estimated[2] = {Render(h, v, kStrengths[0], Occluders::Trunks, Sky::Clear, &inFront),
+                                Render(h, v, kStrengths[2], Occluders::Trunks, Sky::Clear, &inFront)};
+    vf_test_set_config(&saved);
+    SavePng(outDir + L"\\god-rays-source-before-the-character-4.png", taken[1].w, taken[1].h, taken[1].bgra);
+    const Change takenChange = RaysChangedAwayFromTheCharacter(inFront, without[0], without[1], taken[0], taken[1]);
+    const Change estimatedChange =
+        RaysChangedAwayFromTheCharacter(inFront, without[0], without[1], estimated[0], estimated[1]);
+    const int overTheCharacter = LargestBrighteningOn(inFront, taken[0], taken[1]);
+    std::printf("     god rays 4 with the sun behind the own character's shoulders and trunks behind it: the rays away "
+                "from the character differ from those without it by %.2f/255 on average, at most %d/255, with the "
+                "source taken before the character; %.2f/255, at most %d/255, estimated after the world; the "
+                "character brightened by at most %d/255\n",
+                takenChange.mean * 255.0, takenChange.largest, estimatedChange.mean * 255.0, estimatedChange.largest,
+                overTheCharacter);
+    Check(takenChange.mean <= kOpenSkyMeanLimit && takenChange.largest <= kOpenSkyLargestLimit &&
+              overTheCharacter <= kMaxRaysOverTheCharacter,
+          "with the ray source and depth taken before the own character is drawn, the god rays away from it are "
+          "those of the scene without it, and none are drawn over it");
 }
 }

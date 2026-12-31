@@ -1252,7 +1252,7 @@ void CheckResolutionsAndRecreation(IDirect3DDevice9* dev)
     rejected = rejected && !SimulateFrame(dev, fft, SettingsFor(kWaterFftLowResolution), tooMany,
                                           EveryTile(tooMany.size()), kSimulatedSeconds, kFrameSeconds);
     std::printf("     rejected settings report: %s\n", fft.LastFailure());
-    Check(rejected, "water simulation rejects resolutions other than 128 and 256, a zero reference and 9 tiles");
+    Check(rejected, "water simulation rejects resolutions other than 128 and 256, a zero reference and too many tiles");
 
     const bool high =
         SimulateFrame(dev, fft, SettingsFor(kWaterFftHighResolution), tiles, every, kSimulatedSeconds, kFrameSeconds);

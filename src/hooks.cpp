@@ -1,8 +1,11 @@
 #include "hooks.h"
 
+#include "character_last.h"
+#include "client_glue.h"
 #include "client_ripple_sprites.h"
 #include "config.h"
 #include "d3d9_wrap.h"
+#include "draw_order_survey.h"
 #include "engine.h"
 #include "fog_model.h"
 #include "forever_look.h"
@@ -17,6 +20,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <iterator>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -63,6 +67,8 @@ DWORD g_lastReload = 0;
 const char* g_fogNotDrawnReason = "";
 StatusLog g_fogLog;
 StatusLog g_godRayLog;
+StatusLog g_underwaterLog;
+bool g_underwaterMediumDrawn = false;
 
 uintptr_t g_m2BatchFogTarget = engine::kM2BatchFogTarget;
 uintptr_t g_m2FogUploadTarget = engine::kM2FogUploadTarget;
@@ -128,6 +134,58 @@ struct TransparentFogStats
 };
 
 TransparentFogStats g_transparentFogStats = {};
+DrawOrderSurvey g_drawOrderSurvey;
+CharacterModels g_characterModels;
+
+using OpaqueListDrawFn = void(__thiscall*)(void* state, uint32_t pass, const void* elements, const uint32_t* indices,
+                                           uint32_t count);
+
+constexpr uint32_t kOpaquePass = 0;
+constexpr DWORD kCharacterLastStatsIntervalMs = 30000;
+
+uintptr_t g_opaqueListDrawTarget = kOpaqueListDraw;
+bool g_characterLastInstalled = false;
+bool g_opaqueMaterialsReadable = false;
+bool g_drawingWorldModels = false;
+
+struct CharacterLastList
+{
+    CharacterLastRefusal refusal;
+    std::vector<uint32_t> others;
+    std::vector<uint32_t> character;
+    std::vector<uint32_t> cutouts;
+    bool cutoutsApart;
+};
+
+struct CharacterLastPass
+{
+    CharacterLastList lists[2];
+    std::vector<OpaqueElement> described;
+    bool keepsGroundDepth;
+};
+
+struct CharacterLastStats
+{
+    unsigned passes;
+    unsigned wholly;
+    unsigned partly;
+    unsigned refusals[kCharacterLastRefusals];
+    unsigned lastMoved;
+    unsigned lastRoots;
+    unsigned lastAttached;
+    unsigned raySourcesTaken;
+    unsigned raySourcesSkipped;
+    const char* lastRaySourceSkip;
+    unsigned groundDepthsKept;
+    unsigned groundDepthsSkipped;
+    unsigned lastCutouts;
+    unsigned cutoutListsLeft;
+    bool firstMoveLogged;
+};
+
+CharacterLastPass g_characterLastPass;
+CharacterLastStats g_characterLastStats = {};
+DWORD g_characterLastStatsTicks = 0;
 DWORD g_transparentFogStatsTicks = 0;
 bool g_transparentFogStatsDue = false;
 
@@ -142,6 +200,9 @@ bool g_waterPassRanThisFrame = false;
 bool g_waterShadedThisFrame = false;
 bool g_waterRipplesAvailable = true;
 unsigned g_waterClassesThisPass = 0;
+bool g_classifyingUnderWater = false;
+unsigned g_underwaterDraws[kWaterClassCount] = {};
+WaterClass g_underwaterClass = WaterClass::Lake;
 WaterFrameStatus g_waterStatus = {false, "waiting for the world to render"};
 StatusLog g_waterLog;
 unsigned g_drawnWaterClassesTextMask = 0;
@@ -343,7 +404,9 @@ bool TransparentFogStatsCounted()
 
 void ObserveM2BatchFog()
 {
-    g_m2BatchFogObserved = g_transparentFog.armed || TransparentFogStatsCounted() ? 1 : 0;
+    const bool observed =
+        g_transparentFog.armed || TransparentFogStatsCounted() || g_drawOrderSurvey.Surveying();
+    g_m2BatchFogObserved = observed ? 1 : 0;
 }
 
 void DisarmTransparentFog()
@@ -366,36 +429,21 @@ void LeaveTransparentFogWorld()
     DisarmTransparentFog();
 }
 
-
-enum Tally { TBegin, TEnd, TOpaque, TTransp, TText, TWorldDone, TFog, TDoneOut, TTextOut, TRepeat, TComposited, TCount };
-unsigned g_t[TCount] = {};
-DWORD g_tallyTicks = 0;
-
-__declspec(noinline) void Tick(int i)
+void RefreshCharacterModels()
 {
-    ++g_t[i];
-}
-
-void TallyFlush()
-{
-    if (!LogEnabled(LogLevel::Debug))
-        return;
-    const DWORD now = GetTickCount();
-    if (!g_tallyTicks)
-        g_tallyTicks = now;
-    if (now - g_tallyTicks < 1000)
-        return;
-    VF_LOG_DEBUG("tally %lums b%u e%u op%u tr%u tx%u wd%u fog%u wdOut%u txOut%u trRep%u comp%u", now - g_tallyTicks,
-                 g_t[0], g_t[1], g_t[2], g_t[3], g_t[4], g_t[5], g_t[6], g_t[7], g_t[8], g_t[9], g_t[10]);
-    for (unsigned& v : g_t)
-        v = 0;
-    g_tallyTicks = now;
+    float focus[3] = {};
+    const bool focusReadable = engine::ReadCameraFocus(focus);
+    g_characterModels.BeginFrame(focus, focusReadable);
 }
 
 void OnFrameBegin()
 {
-    Tick(TBegin);
     g_renderedThisFrame = false;
+    g_drawOrderSurvey.BeginFrame(GetTickCount(), g_transparentFogHooksInstalled && g_objectFogPlacement &&
+                                                     LogEnabled(LogLevel::Debug));
+    RefreshCharacterModels();
+    ForgetGodRaySourceBeforeTheCharacter(g_worldClient->device());
+    StartWaterFrame(g_worldClient->device());
     ResetTransparentFogFrame();
     if (FogDrawsInPlaceOfStockFog())
         PushStockFogOutOfRange();
@@ -469,10 +517,40 @@ void LogTransparentFogStatsWhenDue()
     g_transparentFogStats = {};
 }
 
+void LogCharacterLastStatsWhenDue()
+{
+    if (!g_characterLastInstalled)
+        return;
+    const DWORD now = GetTickCount();
+    if (now - g_characterLastStatsTicks < kCharacterLastStatsIntervalMs)
+        return;
+    g_characterLastStatsTicks = now;
+    CharacterLastStats& s = g_characterLastStats;
+    if (!s.passes)
+        return;
+    VF_LOG_INFO("own character drawn last in %u of %u opaque M2 passes, partly in %u; last pass moved %u elements of "
+                "%u root and %u attached models; lists left as built: %u without the character, %u split groups, %u "
+                "merging neighbours, %u unreadable",
+                s.wholly, s.passes, s.partly, s.lastMoved, s.lastRoots, s.lastAttached,
+                s.refusals[static_cast<int>(CharacterLastRefusal::NoCharacterElements)],
+                s.refusals[static_cast<int>(CharacterLastRefusal::SplitGroup)],
+                s.refusals[static_cast<int>(CharacterLastRefusal::MergingNeighbour)],
+                s.refusals[static_cast<int>(CharacterLastRefusal::UnreadableElement)]);
+    VF_LOG_INFO("  god ray source taken before the own character in %u frames, skipped in %u%s%s", s.raySourcesTaken,
+                s.raySourcesSkipped, s.raySourcesSkipped ? ", last because " : "",
+                s.raySourcesSkipped && s.lastRaySourceSkip ? s.lastRaySourceSkip : "");
+    if (s.groundDepthsKept || s.groundDepthsSkipped)
+        VF_LOG_INFO("  depth for the shore foam kept before the plants in %u frames, skipped in %u; last frame drew %u "
+                    "cut-out elements after it; lists whose cut-outs stayed in place: %u",
+                    s.groundDepthsKept, s.groundDepthsSkipped, s.lastCutouts, s.cutoutListsLeft);
+    const bool logged = s.firstMoveLogged;
+    s = {};
+    s.firstMoveLogged = logged;
+}
+
 void OnFrameEnd()
 {
-    Tick(TEnd);
-    TallyFlush();
+    LogCharacterLastStatsWhenDue();
     OnLiquidSurfaceEnd();
     LeaveTransparentFogWorld();
     RestorePushedStockFog();
@@ -529,6 +607,7 @@ struct WaterClient
     void (*contacts)(const FrameInputs& in, WaterContactFrame& out);
     bool (*contactsSupported)();
     WaterClass (*classify)(const void* liquidSettings);
+    WaterClass (*cameraLiquid)();
 };
 
 bool GameWaterFrameInputs(FrameInputs& in)
@@ -558,7 +637,8 @@ const WaterClient kGameWaterClient = {&GameFogDevice,
                                       &GameWaterInputs,
                                       &GameWaterContacts,
                                       &engine::WaterContactsSupported,
-                                      &engine::ClassifyWaterSettings};
+                                      &engine::ClassifyWaterSettings,
+                                      &engine::ClassifyCameraLiquid};
 
 FrameInputs g_testWaterFrame = {};
 WaterInputs g_testWaterInputs = {};
@@ -594,8 +674,14 @@ WaterClass TestWaterClass(const void* liquidSettings)
     return liquidSettings ? static_cast<WaterClass>(*static_cast<const int*>(liquidSettings)) : WaterClass::None;
 }
 
+WaterClass TestCameraLiquid()
+{
+    return WaterClass::None;
+}
+
 const WaterClient kTestWaterClient = {&LatestFogDevice,   &TestWaterFrameInputs,       &TestWaterInputs,
-                                      &TestWaterContacts, &TestWaterContactsSupported, &TestWaterClass};
+                                      &TestWaterContacts, &TestWaterContactsSupported, &TestWaterClass,
+                                      &TestCameraLiquid};
 const WaterClient* g_waterClient = &kGameWaterClient;
 
 void RecordFogFrame(bool rendered, bool cameraUnderLiquid, const char* skip)
@@ -644,8 +730,47 @@ WorldFogInputs ReadWorldFogInputs(const Config& cfg)
     if (g_stockFogPushed)
         UseClientFogRangeInsteadOfPushed(world.in);
     UseDeliveredGlow(world.in);
-    world.cameraUnderLiquid = world.valid && world.in.inLiquid && !cfg.underwater;
+    world.cameraUnderLiquid = world.valid && world.in.inLiquid && (!cfg.underwater || cfg.underwaterMedium);
     return world;
+}
+
+void FollowTheCameraLiquid()
+{
+    const WaterClass camera = g_waterClient->cameraLiquid();
+    if (camera != WaterClass::None)
+        g_underwaterClass = camera;
+}
+
+void DrawUnderwaterMedium(FogDevice* device, const FrameInputs& in, const Config& cfg)
+{
+    FollowTheCameraLiquid();
+    WaterInputs water = {};
+    const char* skip = "the client's water colours are unavailable";
+    const bool drawn = g_waterClient->waterInputs(water) &&
+                       ShadeUnderwaterMedium(device, in, water, cfg, g_underwaterClass, &skip);
+    if (drawn)
+    {
+        if (!g_underwaterMediumDrawn)
+            VF_LOG_INFO("under water: the %s medium is drawn over the stock fog %08X from %.1f to %.1f yd",
+                        WaterClassLabel(g_underwaterClass), in.fogColor, in.fogStart, in.fogEnd);
+        g_underwaterMediumDrawn = true;
+        g_underwaterLog.Drawn();
+        return;
+    }
+    g_underwaterMediumDrawn = false;
+    const StatusLogLine line = g_underwaterLog.Skip(skip);
+    if (line.write)
+        LogWrite(line.level, "under water: the water medium was skipped: %s", skip);
+}
+
+void DrawUnderwaterMediumWhenDiving(FogDevice* device, const WorldFogInputs& world, const Config& cfg)
+{
+    if (!world.valid || !world.in.inLiquid || !cfg.underwaterMedium || g_failed || LuxvelumSwitchedOff())
+    {
+        g_underwaterMediumDrawn = false;
+        return;
+    }
+    DrawUnderwaterMedium(device, world.in, cfg);
 }
 
 FogAttempt RenderWorldFogFrom(FogDevice* device, const WorldFogInputs& world, const Config& cfg, FogPass pass)
@@ -653,6 +778,8 @@ FogAttempt RenderWorldFogFrom(FogDevice* device, const WorldFogInputs& world, co
     const char* skip = kInvalidFrameInputs;
     const bool rendered =
         world.valid && !world.cameraUnderLiquid && RenderFog(device, world.in, cfg, pass, &skip);
+    if (pass == FogPass::WholeFrame)
+        DrawUnderwaterMediumWhenDiving(device, world, cfg);
     return {true, rendered, world.cameraUnderLiquid, skip};
 }
 
@@ -669,7 +796,6 @@ FogAttempt RenderWorldFog(FogDevice* device, FogPass pass)
 
 void RecordFogAttempt(const FogAttempt& attempt)
 {
-    Tick(TFog);
     g_renderedThisFrame = attempt.rendered;
     RecordFogFrame(attempt.rendered, attempt.cameraUnderLiquid, attempt.skip);
 }
@@ -752,7 +878,6 @@ void DrawGlareBeforeTheFog()
 void ArmTransparentFog(FogDevice* device)
 {
     g_transparentFog.composited = true;
-    Tick(TComposited);
     g_transparentFog.fit = LastStockFogFit(device);
     g_transparentFog.armed = true;
     ++g_transparentFogStats.earlyComposites;
@@ -761,10 +886,8 @@ void ArmTransparentFog(FogDevice* device)
 
 void OnTransparentsBegin()
 {
-    Tick(TTransp);
-    if (g_transparentFog.composited)
-        Tick(TRepeat);
     g_transparentFog.pastLiquid = true;
+    g_drawOrderSurvey.EnterStage(DrawStage::AfterTheLiquid);
     if (g_transparentFog.composited || g_transparentFog.drawnBeforeWorldText)
         return;
     if (g_failed)
@@ -835,6 +958,15 @@ void CountM2BatchFog(const M2BatchFogArgs& args)
     s.highestExponent = batches ? std::max(s.highestExponent, args.exponent) : args.exponent;
 }
 
+ObjectBounds BoundsOf(const engine::M2ModelPlacement& placement)
+{
+    ObjectBounds bounds;
+    std::memcpy(bounds.origin, placement.world, sizeof(bounds.origin));
+    std::memcpy(bounds.centre, placement.centre, sizeof(bounds.centre));
+    bounds.radius = placement.radius;
+    return bounds;
+}
+
 const ObjectFog* ObjectFogOf(const void* batch)
 {
     engine::M2ModelPlacement placement;
@@ -850,7 +982,7 @@ const ObjectFog* ObjectFogOf(const void* batch)
     cached.model = placement.model;
     cached.fitted = PlacementMatchesCamera(placement.world, placement.cameraDistanceSquared,
                                            frame.fit.scene.in.camPos) &&
-                    FitObjectFog(frame.fit, placement.world, cached.fog);
+                    FitObjectFog(frame.fit, BoundsOf(placement), cached.fog);
     if (!cached.fitted)
         ++g_transparentFogStats.objectsOffCamera;
     return cached.fitted ? &cached.fog : nullptr;
@@ -867,8 +999,40 @@ void ApplyFogOfBatch(const void* batch, M2BatchFogArgs& args)
     ApplyStockFogFit(g_transparentFog.fit, args);
 }
 
+DrawnModelKind SurveyedKind(CharacterModelKind kind)
+{
+    switch (kind)
+    {
+    case CharacterModelKind::Root:
+        return DrawnModelKind::OwnCharacter;
+    case CharacterModelKind::Attached:
+        return DrawnModelKind::AttachedToTheCharacter;
+    default:
+        return DrawnModelKind::Other;
+    }
+}
+
+void SurveyDrawnBatch(const void* batch)
+{
+    if (!g_drawOrderSurvey.Surveying())
+        return;
+    engine::M2ModelPlacement placement;
+    if (engine::ReadM2BatchModelPlacement(batch, placement))
+        g_drawOrderSurvey.Record(placement.model, SurveyedKind(g_characterModels.KindOf(placement.model)),
+                                 placement.cameraDistanceSquared);
+}
+
+void FinishDrawOrderSurvey()
+{
+    if (!g_drawOrderSurvey.Surveying())
+        return;
+    g_drawOrderSurvey.FinishFrame(g_characterModels.FocusReadable());
+    ObserveM2BatchFog();
+}
+
 void OnM2BatchFog(const void* batch, M2BatchFogArgs& args)
 {
+    SurveyDrawnBatch(batch);
     if (TransparentFogStatsCounted())
         CountM2BatchFog(args);
     if (!g_transparentFog.armed)
@@ -879,6 +1043,7 @@ void OnM2BatchFog(const void* batch, M2BatchFogArgs& args)
 
 void OnM2UnfoggedBatch(const void* batch, int& fogOn)
 {
+    SurveyDrawnBatch(batch);
     if (TransparentFogStatsCounted())
         ++g_transparentFogStats.unfoggedBatches;
     if (!g_transparentFog.armed || !g_transparentFog.fit.fogs)
@@ -907,9 +1072,214 @@ void FailTransparentFog()
     DisarmTransparentFog();
 }
 
+void FailWater();
+int WaterGuardFilter(unsigned code, const char* where);
+
+bool GroundDepthWanted()
+{
+    return g_drawingWorldModels && !g_failed && !g_waterFailed && !LuxvelumSwitchedOff() &&
+           GlobalConfig().Get().water && WaterWantsGroundDepth(g_worldClient->device());
+}
+
+bool HidesWeatherUnderWater()
+{
+    return !g_failed && !LuxvelumSwitchedOff() && GlobalConfig().Get().underwaterMedium;
+}
+
+bool GodRaySourceWanted()
+{
+    return GlobalConfig().Get().godRays > 0.0f;
+}
+
+bool CharacterLastWanted()
+{
+    return g_characterLastInstalled && !g_failed && !LuxvelumSwitchedOff() && g_characterModels.FocusReadable() &&
+           (GodRaySourceWanted() || g_characterLastPass.keepsGroundDepth);
+}
+
+void SetCutoutsApart(const uint32_t* indices, uint32_t count, CharacterLastList& list)
+{
+    const bool withoutTheCharacter = list.refusal == CharacterLastRefusal::None;
+    const std::vector<OpaqueElement> remaining =
+        withoutTheCharacter ? WithoutTheCharacter(g_characterLastPass.described) : g_characterLastPass.described;
+    const uint32_t* const remainingIndices = withoutTheCharacter ? list.others.data() : indices;
+    const uint32_t remainingCount = withoutTheCharacter ? static_cast<uint32_t>(list.others.size()) : count;
+    std::vector<uint32_t> solids;
+    const CharacterLastRefusal refusal =
+        SplitCutoutsLast(remaining.data(), remainingIndices, remainingCount, solids, list.cutouts);
+    list.cutoutsApart = refusal == CharacterLastRefusal::None;
+    if (list.cutoutsApart)
+        list.others = std::move(solids);
+    else if (refusal != CharacterLastRefusal::NoCharacterElements)
+        ++g_characterLastStats.cutoutListsLeft;
+}
+
+CharacterLastRefusal PlanCharacterLast(const void* elements, const uint32_t* indices, uint32_t count,
+                                       CharacterLastList& list)
+{
+    const bool setsCutoutsApart = g_characterLastPass.keepsGroundDepth && g_opaqueMaterialsReadable;
+    if (!DescribeOpaqueList(elements, indices, count, g_characterModels, setsCutoutsApart,
+                            g_characterLastPass.described))
+        return CharacterLastRefusal::UnreadableElement;
+    list.refusal = CharacterLastWanted() ? SplitCharacterLast(g_characterLastPass.described.data(), indices, count,
+                                                              list.others, list.character)
+                                         : CharacterLastRefusal::NoCharacterElements;
+    if (setsCutoutsApart)
+        SetCutoutsApart(indices, count, list);
+    return list.refusal;
+}
+
+CharacterLastRefusal PlanCharacterLastGuarded(const void* elements, const uint32_t* indices, uint32_t count,
+                                              CharacterLastList& list)
+{
+    __try
+    {
+        return PlanCharacterLast(elements, indices, count, list);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return CharacterLastRefusal::UnreadableElement;
+    }
+}
+
+void PlanOpaqueList(int list, const void* elements, const uint32_t* indices, uint32_t count)
+{
+    CharacterLastList& planned = g_characterLastPass.lists[list];
+    planned.others.clear();
+    planned.character.clear();
+    planned.cutouts.clear();
+    planned.cutoutsApart = false;
+    planned.refusal = CharacterLastWanted() || g_characterLastPass.keepsGroundDepth
+                          ? PlanCharacterLastGuarded(elements, indices, count, planned)
+                          : CharacterLastRefusal::NoCharacterElements;
+    if (planned.refusal == CharacterLastRefusal::UnreadableElement)
+        planned.cutoutsApart = false;
+    if (planned.refusal != CharacterLastRefusal::None)
+        ++g_characterLastStats.refusals[static_cast<int>(planned.refusal)];
+}
+
+bool Moved(const CharacterLastList& list)
+{
+    return list.refusal == CharacterLastRefusal::None;
+}
+
+bool HoldsNoCharacter(const CharacterLastList& list)
+{
+    return Moved(list) || list.refusal == CharacterLastRefusal::NoCharacterElements;
+}
+
+void DrawPlannedOthers(OpaqueListDrawFn draw, void* state, const void* elements, const uint32_t* indices,
+                       uint32_t count, const CharacterLastList& list)
+{
+    if (Moved(list) || list.cutoutsApart)
+        draw(state, kOpaquePass, elements, list.others.data(), static_cast<uint32_t>(list.others.size()));
+    else
+        draw(state, kOpaquePass, elements, indices, count);
+}
+
+void NoteCharacterLast(bool wholly)
+{
+    CharacterLastStats& s = g_characterLastStats;
+    ++(wholly ? s.wholly : s.partly);
+    s.lastMoved = static_cast<unsigned>(g_characterLastPass.lists[0].character.size() +
+                                        g_characterLastPass.lists[1].character.size());
+    s.lastRoots = g_characterModels.Count(CharacterModelKind::Root);
+    s.lastAttached = g_characterModels.Count(CharacterModelKind::Attached);
+    if (s.firstMoveLogged)
+        return;
+    s.firstMoveLogged = true;
+    VF_LOG_INFO("own character drawn last in the opaque M2 pass: %u elements of the first list and %u of the second "
+                "moved after %u and %u others (%u root and %u attached models)",
+                static_cast<unsigned>(g_characterLastPass.lists[0].character.size()),
+                static_cast<unsigned>(g_characterLastPass.lists[1].character.size()),
+                static_cast<unsigned>(g_characterLastPass.lists[0].others.size()),
+                static_cast<unsigned>(g_characterLastPass.lists[1].others.size()), s.lastRoots, s.lastAttached);
+}
+
+void TakeGodRaySourceBeforeTheOwnCharacter()
+{
+    const char* skip = "";
+    if (TakeGodRaySourceBeforeTheCharacter(g_worldClient->device(), &skip))
+    {
+        ++g_characterLastStats.raySourcesTaken;
+        return;
+    }
+    ++g_characterLastStats.raySourcesSkipped;
+    g_characterLastStats.lastRaySourceSkip = skip;
+}
+
+void OnTheOwnCharacterAboutToBeDrawn(bool wholly)
+{
+    NoteCharacterLast(wholly);
+    g_drawOrderSurvey.EnterStage(DrawStage::OpaqueModelsAfterTheSplit);
+    if (wholly && GodRaySourceWanted())
+        TakeGodRaySourceBeforeTheOwnCharacter();
+}
+
+void DrawCutouts(OpaqueListDrawFn draw, void* state, const void* elements)
+{
+    unsigned drawn = 0;
+    for (const CharacterLastList& list : g_characterLastPass.lists)
+    {
+        if (!list.cutoutsApart)
+            continue;
+        draw(state, kOpaquePass, elements, list.cutouts.data(), static_cast<uint32_t>(list.cutouts.size()));
+        drawn += static_cast<unsigned>(list.cutouts.size());
+    }
+    g_characterLastStats.lastCutouts = drawn;
+}
+
+void KeepGroundDepthBeforeThePlants()
+{
+    __try
+    {
+        const bool kept = KeepWaterGroundDepth(g_worldClient->device());
+        ++(kept ? g_characterLastStats.groundDepthsKept : g_characterLastStats.groundDepthsSkipped);
+    }
+    __except (WaterGuardFilter(GetExceptionCode(), "ground depth copy"))
+    {
+        FailWater();
+    }
+}
+
+void DrawOpaqueList(void* state, uint32_t pass, const void* elements, const uint32_t* indices, uint32_t count,
+                    int list)
+{
+    const auto draw = reinterpret_cast<OpaqueListDrawFn>(g_opaqueListDrawTarget);
+    if (pass != kOpaquePass)
+    {
+        draw(state, pass, elements, indices, count);
+        return;
+    }
+    if (list == 0)
+    {
+        ++g_characterLastStats.passes;
+        RefreshCharacterModels();
+        g_characterLastPass.keepsGroundDepth = GroundDepthWanted();
+    }
+    PlanOpaqueList(list, elements, indices, count);
+    DrawPlannedOthers(draw, state, elements, indices, count, g_characterLastPass.lists[list]);
+    if (list == 0)
+        return;
+    if (g_characterLastPass.keepsGroundDepth)
+    {
+        KeepGroundDepthBeforeThePlants();
+        DrawCutouts(draw, state, elements);
+    }
+    const CharacterLastList& first = g_characterLastPass.lists[0];
+    const CharacterLastList& second = g_characterLastPass.lists[1];
+    if (!Moved(first) && !Moved(second))
+        return;
+    OnTheOwnCharacterAboutToBeDrawn(HoldsNoCharacter(first) && HoldsNoCharacter(second));
+    if (Moved(first))
+        draw(state, kOpaquePass, elements, first.character.data(), static_cast<uint32_t>(first.character.size()));
+    if (Moved(second))
+        draw(state, kOpaquePass, elements, second.character.data(), static_cast<uint32_t>(second.character.size()));
+}
+
 void OnOpaqueDone()
 {
-    Tick(TOpaque);
+    g_drawOrderSurvey.EnterStage(DrawStage::BeforeTheLiquid);
     FogDevice* device = g_worldClient->device();
     if (!device)
         return;
@@ -918,9 +1288,6 @@ void OnOpaqueDone()
 
 void DrawFogBeforeWorldText()
 {
-    Tick(TText);
-    if (!g_transparentFog.inWorld)
-        Tick(TTextOut);
     if (g_failed || LuxvelumSwitchedOff() || !g_transparentFog.inWorld || g_transparentFog.composited ||
         g_transparentFog.drawnBeforeWorldText)
         return;
@@ -942,9 +1309,7 @@ void DrawFogAtWorldDone()
 
 void OnWorldDone()
 {
-    Tick(TWorldDone);
-    if (!g_transparentFog.inWorld)
-        Tick(TDoneOut);
+    FinishDrawOrderSurvey();
     DrawFogAtWorldDone();
     DisarmTransparentFog();
     g_worldClient->endWorld();
@@ -1024,6 +1389,7 @@ WaterArming ArmWaterPass(FogDevice* device, const Config& cfg, const char** reas
     }
     if (in.inLiquid)
     {
+        g_classifyingUnderWater = true;
         *reason = "camera under water";
         return WaterArming::Idle;
     }
@@ -1048,6 +1414,8 @@ void OnWaterPassBegin(const void* liquidRenderer)
     g_waterPassRanThisFrame = true;
     g_waterPassDevice = nullptr;
     g_waterClassesThisPass = 0;
+    g_classifyingUnderWater = false;
+    std::fill(std::begin(g_underwaterDraws), std::end(g_underwaterDraws), 0u);
     const Config& cfg = GlobalConfig().Get();
     if (g_waterFailed || !cfg.water || LuxvelumSwitchedOff())
         return;
@@ -1104,6 +1472,16 @@ void TagWaterDrawUnsafe(const void* liquidSettings)
     TagWaterDraw(g_waterPassDevice, waterClass);
     if (waterClass != WaterClass::None)
         g_waterClassesThisPass |= WaterClassBit(waterClass);
+}
+
+void CountUnderwaterDrawUnsafe(const void* liquidSettings)
+{
+    const int index = static_cast<int>(g_waterClient->classify(liquidSettings));
+    if (index <= 0 || index >= kWaterClassCount)
+        return;
+    ++g_underwaterDraws[index];
+    const unsigned* most = std::max_element(std::begin(g_underwaterDraws), std::end(g_underwaterDraws));
+    g_underwaterClass = static_cast<WaterClass>(most - std::begin(g_underwaterDraws));
 }
 
 void AbortArmedWaterPass()
@@ -1175,10 +1553,26 @@ void FailWater()
     }
 }
 
+void CountUnderwaterDraw(const void* liquidSettings)
+{
+    __try
+    {
+        CountUnderwaterDrawUnsafe(liquidSettings);
+    }
+    __except (WaterGuardFilter(GetExceptionCode(), "water classification under water"))
+    {
+        FailWater();
+    }
+}
+
 bool TagArmedWaterDraw(const void* liquidSettings)
 {
     if (!g_waterPassDevice)
+    {
+        if (g_classifyingUnderWater)
+            CountUnderwaterDraw(liquidSettings);
         return false;
+    }
     __try
     {
         TagWaterDrawUnsafe(liquidSettings);
@@ -1408,8 +1802,20 @@ extern "C" void __cdecl vf_on_m2_unfogged_batch(const void* batch, int* fogOn)
     }
 }
 
+extern "C" void __cdecl vf_draw_opaque_list(void* state, uint32_t pass, const void* elements,
+                                            const uint32_t* indices, uint32_t count, int list)
+{
+    DrawOpaqueList(state, pass, elements, indices, count, list);
+}
+
+extern "C" void __cdecl vf_on_opaque_begin()
+{
+    g_drawingWorldModels = true;
+}
+
 extern "C" void __cdecl vf_on_opaque_done()
 {
+    g_drawingWorldModels = false;
     __try
     {
         OnOpaqueDone();
@@ -1450,12 +1856,45 @@ __declspec(naked) static void WorldRenderThunk()
 __declspec(naked) static void OpaqueM2PassThunk()
 {
     __asm {
+        pushad
+        call vf_on_opaque_begin
+        popad
         push dword ptr [esp + 4]
         call dword ptr [g_opaqueM2PassTarget]
         pushad
         call vf_on_opaque_done
         popad
         ret 4
+    }
+}
+
+__declspec(naked) static void OpaqueFirstListThunk()
+{
+    __asm {
+        push 0
+        push dword ptr [esp + 0x14]
+        push dword ptr [esp + 0x14]
+        push dword ptr [esp + 0x14]
+        push dword ptr [esp + 0x14]
+        push ecx
+        call vf_draw_opaque_list
+        add esp, 0x18
+        ret 0x10
+    }
+}
+
+__declspec(naked) static void OpaqueSecondListThunk()
+{
+    __asm {
+        push 1
+        push dword ptr [esp + 0x14]
+        push dword ptr [esp + 0x14]
+        push dword ptr [esp + 0x14]
+        push dword ptr [esp + 0x14]
+        push ecx
+        call vf_draw_opaque_list
+        add esp, 0x18
+        ret 0x10
     }
 }
 
@@ -1559,6 +1998,12 @@ __declspec(naked) static void ScreenEffectsThunk()
         popad
         jmp dword ptr [g_screenEffectsTarget]
     }
+}
+
+static void __cdecl UnderwaterWeatherThunk()
+{
+    if (!HidesWeatherUnderWater())
+        reinterpret_cast<void(__cdecl*)()>(engine::kWeatherDrawTarget)();
 }
 
 __declspec(naked) static void WaterPassThunk()
@@ -1810,7 +2255,7 @@ void EnableForeverLookOnHookedClient()
                      static_cast<unsigned>(engine::kScreenEffectsSite));
     const bool glow = worldDoneHooked && frameEndHooked && engine::GlowPassColourLayoutMatches();
     const bool grading = worldDoneHooked && frameEndHooked && engine::GradingPlacementMatches();
-    EnableForeverLook(&GameFogDevice, glow, grading);
+    EnableForeverLook(&GameFogDevice, glow, grading, engine::GlueScreensReadable({}));
 }
 
 void InstallUnfoggedM2BatchHook()
@@ -1826,6 +2271,45 @@ void InstallUnfoggedM2BatchHook()
         return;
     }
     VF_LOG_INFO("unfogged M2 batch hook installed at 0x%08X", static_cast<unsigned>(engine::kM2UnfoggedBatchSite));
+}
+
+void InstallCharacterLastHooks()
+{
+    const CallSite sites[] = {
+        {kOpaqueFirstListSite, kOpaqueListDraw, &OpaqueFirstListThunk},
+        {kOpaqueSecondListSite, kOpaqueListDraw, &OpaqueSecondListThunk},
+    };
+    if (!engine::OpaqueListLayoutMatches({}))
+    {
+        VF_LOG_ERROR("opaque M2 list hooks not installed: the client's opaque list code differs from the 12340 client; "
+                     "the own character is drawn in the client's order");
+        return;
+    }
+    if (!SitesHoldTheClientCalls(sites, "opaque M2 list") || !PatchCallSites(sites))
+        return;
+    g_characterLastInstalled = true;
+    g_opaqueMaterialsReadable = engine::OpaqueMaterialLayoutMatches({});
+    if (!g_opaqueMaterialsReadable)
+        VF_LOG_ERROR("the client's M2 material reads differ from the 12340 client; water foams around plants that are "
+                     "models");
+    VF_LOG_INFO("opaque M2 list hooks installed at 0x%08X and 0x%08X; the own character is drawn last while god rays "
+                "or water are on",
+                static_cast<unsigned>(kOpaqueFirstListSite), static_cast<unsigned>(kOpaqueSecondListSite));
+}
+
+void InstallUnderwaterWeatherHook()
+{
+    if (!SiteMatches(engine::kUnderwaterWeatherSite, engine::kWeatherDrawTarget) ||
+        !PatchCallSite(engine::kUnderwaterWeatherSite, engine::kWeatherDrawTarget,
+                       reinterpret_cast<const void*>(&UnderwaterWeatherThunk)))
+    {
+        VF_LOG_ERROR("under-water weather hook not installed: the client's call at 0x%08X differs from the 12340 "
+                     "client; rain and snow are drawn under water",
+                     static_cast<unsigned>(engine::kUnderwaterWeatherSite));
+        return;
+    }
+    VF_LOG_INFO("under-water weather hook installed at 0x%08X",
+                static_cast<unsigned>(engine::kUnderwaterWeatherSite));
 }
 
 bool InstallTransparentFogHooks()

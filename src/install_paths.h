@@ -8,6 +8,8 @@ struct InstallPaths
     std::string ini;
     std::string fogData;
     std::string waterData;
+    std::string waterFlow;
+    std::string waterRegions;
     std::string zoneHalo;
     std::string shippedZoneHalo;
 };

@@ -28,6 +28,9 @@ constexpr float kBlackwingLairParams85Glow = 0.9f;
 const float kInsideBlackwingLair[3] = {-7520.0f, -1050.0f, 450.0f};
 constexpr uint32_t kEasternPlaguelandsLight = 42;
 const float kEasternPlaguelandsLight42Centre[3] = {2597.6f, -4303.8f, 80.0f};
+const float kLochModanLake[3] = {-4973.0f, -3312.0f, 290.0f};
+constexpr int kGroundLayer = 2;
+constexpr float kWaterDensityOverAir = 5.0f;
 
 bool NearVector(const float* v, float x, float y, float z)
 {
@@ -51,9 +54,9 @@ void CheckHyjalNoise(const FogData& data)
                 fog.layers[1].noise.presence, fog.layers[2].noise.presence);
     Check(resolved && fog.lightCount == 1 && fog.lightIds[0] == kHyjalLight && haze.presence == 1.0f &&
               Near(haze.octaveShare[0], 1.0f) && Near(haze.octaveShare[1], 1.0f) &&
-              Near(haze.tileYards[0], 5000.0f) && Near(haze.tileYards[1], 5000.0f) &&
-              NearVector(haze.velocity[0], 15.0f, 15.0f, 15.0f) &&
-              NearVector(haze.velocity[1], -30.0f, -30.0f, -30.0f) && fog.layers[1].noise.presence == 0.0f &&
+              Near(haze.tileYards[0], 1500.0f) && Near(haze.tileYards[1], 3000.0f) &&
+              NearVector(haze.velocity[0], 50.0f, 50.0f, 50.0f) &&
+              NearVector(haze.velocity[1], -50.0f, -50.0f, -50.0f) && fog.layers[1].noise.presence == 0.0f &&
               fog.layers[2].noise.presence == 0.0f,
           "Hyjal carries its authored two-octave noise on the haze layer only");
 }
@@ -77,8 +80,8 @@ void CheckStormNoiseFollowsTheStormWeight(const FogData& data)
     Check(resolved && noise[0].presence == 0.0f && Near(noise[4].presence, 1.0f) && Near(half.presence, 0.5f) &&
               std::fabs(noise[3].presence - noise[1].presence) < 0.03f,
           "storm noise fades in with the storm weight instead of switching at half weight");
-    Check(Near(half.tileYards[0], 300.0f) && Near(half.tileYards[1], 300.0f) &&
-              NearVector(half.velocity[0], 0.5f, 0.5f, 0.0f) && NearVector(half.velocity[1], -1.0f, -1.0f, 0.0f),
+    Check(Near(half.tileYards[0], 50.0f) && Near(half.tileYards[1], 100.0f) &&
+              NearVector(half.velocity[0], 3.0f, 3.0f, 0.0f) && NearVector(half.velocity[1], -3.0f, -3.0f, 0.0f),
           "blended noise keeps the scale and drift of the layers that carry it");
 }
 
@@ -190,8 +193,49 @@ void CheckStormWithoutFogKeysKeepsTheClearFog(const FogData& data)
     Check(kept, "a storm whose light params carry no fog keys keeps the clear fog instead of fading it out");
 }
 
+LightParamsSelection UnderWater(float storm = 0.0f)
+{
+    LightParamsSelection selection = Storm(storm);
+    selection.underWater = true;
+    return selection;
+}
+
+bool SameLayers(const AuthoredFog& a, const AuthoredFog& b)
+{
+    bool same = a.layerCount == b.layerCount;
+    for (int i = 0; same && i < a.layerCount; ++i)
+        same = Near(a.layers[i].density, b.layers[i].density) && Near(a.layers[i].start, b.layers[i].start) &&
+               NearVector(a.layers[i].emissive, b.layers[i].emissive[0], b.layers[i].emissive[1],
+                          b.layers[i].emissive[2]);
+    return same;
+}
+
+void CheckWaterTakesTheFogOfItsZone(const FogData& data)
+{
+    AuthoredFog air = {};
+    AuthoredFog water = {};
+    AuthoredFog sea = {};
+    AuthoredFog lightWithoutWater = {};
+    const bool resolved =
+        data.Resolve(kEasternKingdoms, kLochModanLake, kNoon, kClearWeather, air) &&
+        data.Resolve(kEasternKingdoms, kLochModanLake, kNoon, UnderWater(), water) &&
+        data.Resolve(kEasternKingdoms, kOpenSeaWestOfElwynn, kNoon, UnderWater(), sea) &&
+        data.Resolve(kEasternKingdoms, kBlastedLandsLight19Centre, kNoon, UnderWater(), lightWithoutWater);
+    const AuthoredLayer& lake = water.layers[kGroundLayer];
+    std::printf("     Loch Modan at noon: density %.2f in the air, %.2f under water with colour %.2f %.2f %.2f; "
+                "Blasted Lands light 19 under water %.2f, the open sea %.2f\n",
+                air.layers[kGroundLayer].density, lake.density, lake.emissive[0], lake.emissive[1], lake.emissive[2],
+                lightWithoutWater.layers[kGroundLayer].density, sea.layers[kGroundLayer].density);
+    Check(resolved && lake.density > air.layers[kGroundLayer].density * kWaterDensityOverAir &&
+              lake.emissive[1] > lake.emissive[0] && lake.emissive[1] > lake.emissive[2],
+          "under water a light gives the fog of its underwater light params, dense and green in Loch Modan");
+    Check(resolved && !SameLayers(water, sea) && SameLayers(lightWithoutWater, sea),
+          "a light whose underwater light params carry no fog takes the underwater fog of its map");
+}
+
 void CheckAuthoredFogExtras(const FogData& data)
 {
+    CheckWaterTakesTheFogOfItsZone(data);
     CheckStormWithoutFogKeysKeepsTheClearFog(data);
     CheckHyjalNoise(data);
     CheckStormNoiseFollowsTheStormWeight(data);

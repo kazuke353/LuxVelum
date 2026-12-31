@@ -50,7 +50,8 @@ jobs:
           $package = 'build/package'
           New-Item -ItemType Directory -Path $package | Out-Null
           $files = 'Luxvelum.dll', 'WTF/Luxvelum.ini', 'Data/Luxvelum/fogdata.bin',
-            'Data/Luxvelum/fogdata-without-darker-nights.bin', 'Data/Luxvelum/waterdata.bin', 'Data/Luxvelum/zones.ini'
+            'Data/Luxvelum/fogdata-without-darker-nights.bin', 'Data/Luxvelum/waterdata.bin',
+            'Data/Luxvelum/waterflow.bin', 'Data/Luxvelum/watertypes.bin', 'Data/Luxvelum/zones.ini'
           foreach ($file in $files) {
             $destination = "$package/$file"
             New-Item -ItemType Directory -Force -Path (Split-Path -Parent $destination) | Out-Null
@@ -178,8 +179,10 @@ jobs:
             echo "Then, with the client closed, unzip \`Luxvelum-Win32.zip\` into the client folder next to"
             echo "\`Wow.exe\`: it puts \`Luxvelum.dll\` next to \`Wow.exe\`, \`fogdata.bin\` and"
             echo "\`fogdata-without-darker-nights.bin\` (Luxvelum loads the one that matches the client's night"
-            echo "lighting, with or without the Project Reforged darker nights patch), \`waterdata.bin\` and"
-            echo "\`zones.ini\` (the shipped sun and moon halo per zone) into \`Data\\Luxvelum\`, and"
+            echo "lighting, with or without the Project Reforged darker nights patch), \`waterdata.bin\`,"
+            echo "\`waterflow.bin\` (the flow of the rivers), \`watertypes.bin\` (the water type of each region) and"
+            echo "\`zones.ini\` (the shipped sun and moon halo per zone)"
+            echo "into \`Data\\Luxvelum\`, and"
             echo "\`Luxvelum.ini\` (the default settings) into \`WTF\`. Your own halos in"
             echo "\`WTF\\Luxvelum-zones.ini\` are not in the package and stay as they are. The log is"
             echo "written to \`Logs\\Luxvelum.log\`. Delete the \`version.dll\` of a CoAVolFog or Luxveil package,"
@@ -399,8 +402,10 @@ jobs:
             echo "Then, with the client closed, unzip \`Luxvelum-Win32.zip\` into the client folder next to"
             echo "\`Wow.exe\`: it puts \`Luxvelum.dll\` next to \`Wow.exe\`, \`fogdata.bin\` and"
             echo "\`fogdata-without-darker-nights.bin\` (Luxvelum loads the one that matches the client's night"
-            echo "lighting, with or without the Project Reforged darker nights patch), \`waterdata.bin\` and"
-            echo "\`zones.ini\` (the shipped sun and moon halo per zone) into \`Data\\Luxvelum\`, and"
+            echo "lighting, with or without the Project Reforged darker nights patch), \`waterdata.bin\`,"
+            echo "\`waterflow.bin\` (the flow of the rivers), \`watertypes.bin\` (the water type of each region) and"
+            echo "\`zones.ini\` (the shipped sun and moon halo per zone)"
+            echo "into \`Data\\Luxvelum\`, and"
             echo "\`Luxvelum.ini\` (the default settings) into \`WTF\`. Your own halos in"
             echo "\`WTF\\Luxvelum-zones.ini\` are not in the package and stay as they are. The log is"
             echo "written to \`Logs\\Luxvelum.log\`. Delete the \`version.dll\` of a CoAVolFog or Luxveil package,"

@@ -68,6 +68,7 @@ vf_shader(ps_density_probe vf_density_probe.hlsl ps_3_0)
 vf_shader(ps_temporal vf_temporal.hlsl ps_3_0)
 vf_shader(ps_sun_shadow vf_sun_shadow.hlsl ps_3_0)
 vf_shader(ps_history_depth vf_history_depth.hlsl ps_3_0)
+vf_shader(ps_halo_shadow vf_halo_shadow.hlsl ps_3_0)
 vf_shader(ps_composite_low vf_composite.hlsl ps_3_0 /DSTEPS=16 /DLOCAL_LIGHTS=0)
 vf_shader(ps_composite_mid vf_composite.hlsl ps_3_0 /DSTEPS=24 /DLOCAL_LIGHTS=0)
 vf_shader(ps_composite_high vf_composite.hlsl ps_3_0 /DSTEPS=32 /DLOCAL_LIGHTS=0)
@@ -108,6 +109,7 @@ vf_shader(ps_silhouette_mask vf_silhouette_mask.hlsl ps_3_0 /DLOCAL_LIGHTS=0)
 vf_shader(ps_ray_mask vf_ray_mask.hlsl ps_3_0)
 vf_shader(ps_ray_blur vf_ray_blur.hlsl ps_3_0)
 vf_shader(ps_ray_shafts vf_ray_shafts.hlsl ps_3_0)
+vf_shader(ps_depth_snapshot vf_depth_snapshot.hlsl ps_3_0)
 vf_shader(ps_ray_composite vf_ray_composite.hlsl ps_3_0 /DSTEPS=16 /DLOCAL_LIGHTS=0)
 vf_shader(ps_probe vf_probe.hlsl ps_3_0)
 vf_shader(ps_depth_check vf_depth_check.hlsl ps_3_0)
@@ -153,13 +155,19 @@ add_library(Luxvelum SHARED
     src/character_on_screen.cpp
     src/client_camera_focus.cpp
     src/client_code.cpp
+    src/client_glue.cpp
     src/client_light_stay.cpp
     src/client_map.cpp
     src/client_ripple_sprites.cpp
     src/config.cpp
     src/d3d9_wrap.cpp
     src/dllmain.cpp
+    src/character_last.cpp
+    src/draw_order_survey.cpp
     src/dxvk_vendor.cpp
+    src/vertex_shader_survey.cpp
+    src/grass_blade_survey.cpp
+    src/grass_wind.cpp
     src/engine.cpp
     src/engine_actors.cpp
     src/engine_lights.cpp
@@ -186,9 +194,12 @@ add_library(Luxvelum SHARED
     src/water_contacts.cpp
     src/water_data.cpp
     src/water_fft.cpp
+    src/water_flow.cpp
+    src/water_regions.cpp
     src/water_renderer.cpp
     src/water_ripples.cpp
     src/water_spectrum.cpp
+    src/world_image.cpp
     src/zone_halo.cpp
     src/Luxvelum.def)
 add_dependencies(Luxvelum vf_shaders)
@@ -202,13 +213,18 @@ target_link_libraries(version PRIVATE Luxvelum)
 target_compile_definitions(version PRIVATE WIN32_LEAN_AND_MEAN)
 
 add_executable(vfog_harness tests/harness.cpp src/celestial_occlusion.cpp src/character_on_screen.cpp
-               src/client_camera_focus.cpp src/client_code.cpp src/client_light_stay.cpp src/client_map.cpp
+               src/client_camera_focus.cpp src/client_code.cpp src/client_glue.cpp src/client_light_stay.cpp
+               src/client_map.cpp
                src/client_ripple_sprites.cpp src/config.cpp src/engine_actors.cpp src/engine_lights.cpp
                src/light_on_screen.cpp src/local_light_stabiliser.cpp src/fog_data.cpp src/fog_model.cpp
                src/gpu_timing.cpp src/install_paths.cpp src/log.cpp src/noise_volume.cpp src/transparent_fog.cpp
                src/water_contacts.cpp src/water_data.cpp src/water_spectrum.cpp src/water_fft.cpp
+               src/water_flow.cpp
+               src/water_regions.cpp
                src/water_ripples.cpp src/status_log.cpp src/zone_halo.cpp src/client_light_bands.cpp
-               src/fog_data_choice.cpp src/dxvk_vendor.cpp)
+               src/fog_data_choice.cpp src/dxvk_vendor.cpp src/vertex_shader_survey.cpp
+               src/draw_order_survey.cpp src/character_last.cpp
+               src/grass_blade_survey.cpp src/grass_wind.cpp src/world_image.cpp)
 target_include_directories(vfog_harness PRIVATE src ${SHADER_OUT} ${BUILD_ID_DIR})
 target_compile_definitions(vfog_harness PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
 target_link_libraries(vfog_harness PRIVATE Luxvelum user32 ole32 windowscodecs)
@@ -218,7 +234,8 @@ add_custom_target(luxvelum_runtime_files ALL
             $<TARGET_FILE_DIR:Luxvelum>/WTF
     COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/data/fogdata.bin
             ${CMAKE_CURRENT_SOURCE_DIR}/data/fogdata-without-darker-nights.bin
-            ${CMAKE_CURRENT_SOURCE_DIR}/data/waterdata.bin ${CMAKE_CURRENT_SOURCE_DIR}/data/zones.ini
+            ${CMAKE_CURRENT_SOURCE_DIR}/data/waterdata.bin ${CMAKE_CURRENT_SOURCE_DIR}/data/waterflow.bin
+            ${CMAKE_CURRENT_SOURCE_DIR}/data/watertypes.bin ${CMAKE_CURRENT_SOURCE_DIR}/data/zones.ini
             $<TARGET_FILE_DIR:Luxvelum>/Data/Luxvelum
     COMMENT "Copying Luxvelum.ini into WTF and the fog, water and zone data into Data/Luxvelum beside Luxvelum.dll"
     VERBATIM)

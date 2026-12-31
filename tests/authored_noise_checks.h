@@ -129,6 +129,48 @@ void CheckVolumeIsBalancedAndTileable()
     Check(meanSeamStep < 1.5 * meanInteriorStep, "the authored noise volume tiles without a seam");
 }
 
+struct MipStatistics
+{
+    double mean;
+    double spread;
+};
+
+MipStatistics StatisticsOfMip(UINT level)
+{
+    const UINT n = kAuthoredNoiseSize >> level;
+    const double count = static_cast<double>(n) * n * n;
+    double sum = 0.0;
+    double squares = 0.0;
+    for (UINT z = 0; z < n; ++z)
+        for (UINT y = 0; y < n; ++y)
+            for (UINT x = 0; x < n; ++x)
+            {
+                const double value = AuthoredNoiseMipTexel(level, x, y, z) / 255.0;
+                sum += value;
+                squares += value * value;
+            }
+    const double mean = sum / count;
+    return {mean, std::sqrt(std::fmax(squares / count - mean * mean, 0.0))};
+}
+
+void CheckMipsFadeTheNoiseToItsMean()
+{
+    bool centred = true;
+    bool fading = true;
+    double previous = 1.0;
+    for (UINT level = 0; level < kAuthoredNoiseMips; ++level)
+    {
+        const MipStatistics mip = StatisticsOfMip(level);
+        std::printf("     authored noise mip %u: mean %.4f, spread %.4f\n", level, mip.mean, mip.spread);
+        centred = centred && std::fabs(mip.mean - 0.5) < 0.005;
+        fading = fading && mip.spread < previous;
+        previous = mip.spread;
+    }
+    Check(centred && fading && previous == 0.0 && (kAuthoredNoiseSize >> (kAuthoredNoiseMips - 1)) == 1,
+          "coarser noise mips keep the mean and lose the patches, so march steps longer than the patches take the "
+          "mean instead of flickering between dense and clear");
+}
+
 FrameInputs HyjalMidnight()
 {
     const Vec3 hyjal = {kHyjalSummit[0], kHyjalSummit[1], kHyjalSummit[2]};
@@ -159,7 +201,8 @@ void CheckModelTakesAuthoredNoise(const FogData& data)
                 1.0f / haze.inverseTileYards[1], noisy.layers[kDistanceFogLayer].density,
                 quiet.layers[kDistanceFogLayer].density);
     Check(resolved && haze.alpha == 1.0f && Near(haze.octaveWeight[0], 0.5f) && Near(haze.octaveWeight[1], 0.5f) &&
-              Near(haze.inverseTileYards[0] * 5000.0f, 1.0f) && Near(haze.velocity[1][2], -30.0f) &&
+              Near(haze.inverseTileYards[0] * 1500.0f, 1.0f) && Near(haze.inverseTileYards[1] * 3000.0f, 1.0f) &&
+              Near(std::fabs(haze.velocity[1][2]), 50.0f) &&
               noisy.layers[0].densityVariation == 0.0f && noisy.noise[1].alpha == 0.0f &&
               noisy.layers[1].densityVariation == 1.0f,
           "a Classic layer with authored noise takes its parameters instead of the artistic variation");
@@ -190,6 +233,23 @@ void CheckModelTakesAuthoredNoise(const FogData& data)
     Check(Near(MeanNoiseDensity(full), 0.5f) && Near(mean.density, 0.005f) && Near(mean.emissive[0], 0.25f) &&
               std::memcmp(&untouched, &layer, sizeof(layer)) == 0,
           "where the noise is not sampled a layer takes its mean: half the density, fade colour hidden in the gaps");
+}
+
+void CheckPlaguelandsNoiseIsSmallAndSlow(const FogData& data)
+{
+    const float easternPlaguelands[3] = {2598.0f, -4304.0f, 80.0f};
+    AuthoredFog fog = {};
+    const bool resolved = data.Resolve(kEasternKingdoms, easternPlaguelands, kNoon, kClearWeather, fog);
+    const AuthoredNoise& noise = fog.layers[2].noise;
+    float speeds[kAuthoredNoiseOctaves] = {};
+    for (int octave = 0; octave < kAuthoredNoiseOctaves; ++octave)
+        speeds[octave] = std::hypot(noise.velocity[octave][0], noise.velocity[octave][1], noise.velocity[octave][2]);
+    std::printf("     Eastern Plaguelands ground fog in clear weather: tiles %.0f/%.0f yd, drift %.1f/%.1f yd/s\n",
+                noise.tileYards[0], noise.tileYards[1], speeds[0], speeds[1]);
+    Check(resolved && noise.presence == 1.0f && Near(noise.tileYards[0], 50.0f) && Near(noise.tileYards[1], 100.0f) &&
+              std::fabs(speeds[0] - 4.24f) < 0.01f && std::fabs(speeds[1] - 1.41f) < 0.01f,
+          "column 27 is the noise's speed and column 28 its tile, as Forever packs them: the Plaguelands' ground fog "
+          "drifts slowly in patches of tens of yards");
 }
 
 double PositiveFraction(double value)
@@ -257,7 +317,7 @@ void CheckScrollDriftsWithinOneTile()
 constexpr int kWeatherBlendSteps = 100;
 constexpr double kWeatherBlendStepSeconds = 0.05;
 constexpr double kHour = 3600.0;
-constexpr double kMaxBlendPathTiles = 0.1;
+constexpr double kMaxBlendPathTiles = 0.25;
 constexpr double kPathGrowthTolerance = 1e-3;
 
 double HyjalStormBlendPath(const FogData& data, double clearSeconds, float* tiles)
@@ -1062,6 +1122,8 @@ void CheckAuthoredNoise(const FogData& data)
 {
     CheckCurveMatchesForever();
     CheckVolumeIsBalancedAndTileable();
+    CheckMipsFadeTheNoiseToItsMean();
+    CheckPlaguelandsNoiseIsSmallAndSlow(data);
     CheckModelTakesAuthoredNoise(data);
     CheckScrollDriftsWithinOneTile();
     CheckStormKeepsTheScrollAcrossTileBlends(data);

@@ -80,12 +80,12 @@ void CheckLocalLightInputs()
     Check(strongest && pooled,
           "eight strongest nearby point lights are selected independently of native list order, and the ranked "
           "candidate pool keeps the ones behind them");
-    light = PointLightFixture(40.0f);
-    light.color[0] = 64.0f;
+    light = PointLightFixture(12.5f);
+    light.color[0] = kMaxLocalPointLightPeak;
     const bool brighterSelected = engine::SelectLocalPointLight(forwards, light, camera, {});
     bool present = false;
     for (uint32_t i = 0; i < forwards.pointLightCount; ++i)
-        present = present || forwards.pointLights[i].position[0] == 40.0f;
+        present = present || forwards.pointLights[i].position[0] == 12.5f;
     Check(brighterSelected && present && forwards.pointLightCount == kMaxLocalPointLights,
           "point-light selection accounts for brightness as well as distance");
     light = PointLightFixture(1000.0f);
@@ -460,6 +460,7 @@ void CheckPointLightTableCapture()
 constexpr float kStatueGreen = 255.0f;
 constexpr float kStatueRed = 65.9f;
 constexpr float kLinearGamma = 2.2f;
+constexpr float kHdrLampPeak = 6.0f;
 
 LocalPointLight ColouredLightFixture(float x, float red, float green, float blue)
 {
@@ -487,21 +488,30 @@ void CheckHdrLocalLightColours()
 {
     const PointLightUpload linear = {true, 1.0f};
     const PointLightUpload gamma = {false, 1.0f};
-    const LocalPointLight statue = ColouredLightFixture(0.0f, kStatueRed, kStatueGreen, kStatueGreen);
-    const float statueChroma = std::pow(kStatueRed / kStatueGreen, kLinearGamma) * kStatueGreen;
-    Check(UploadedColourIs(statue, linear, {statueChroma, kStatueGreen, kStatueGreen}),
-          "an HDR point light linearises its chromaticity and keeps its peak intensity linear (255, not 255^2.2)");
-    const LocalPointLight halfStatue =
-        ColouredLightFixture(0.0f, kStatueRed * 0.5f, kStatueGreen * 0.5f, kStatueGreen * 0.5f);
-    Check(UploadedColourIs(halfStatue, linear, {statueChroma * 0.5f, kStatueGreen * 0.5f, kStatueGreen * 0.5f}),
+    const float lampRatio = kStatueRed / kStatueGreen;
+    const float lampChroma = std::pow(lampRatio, kLinearGamma);
+    const LocalPointLight hdrLamp = ColouredLightFixture(0.0f, kHdrLampPeak * lampRatio, kHdrLampPeak, kHdrLampPeak);
+    Check(UploadedColourIs(hdrLamp, linear, {lampChroma * kHdrLampPeak, kHdrLampPeak, kHdrLampPeak}),
+          "an HDR point light linearises its chromaticity and keeps its peak intensity linear (6, not 6^2.2)");
+    const LocalPointLight halfLamp =
+        ColouredLightFixture(0.0f, kHdrLampPeak * lampRatio * 0.5f, kHdrLampPeak * 0.5f, kHdrLampPeak * 0.5f);
+    Check(UploadedColourIs(halfLamp, linear, {lampChroma * kHdrLampPeak * 0.5f, kHdrLampPeak * 0.5f,
+                                              kHdrLampPeak * 0.5f}),
           "halving an HDR light's intensity halves its uploaded colour");
+    const LocalPointLight statue = ColouredLightFixture(0.0f, kStatueRed, kStatueGreen, kStatueGreen);
+    const float peak = kMaxLocalPointLightPeak;
+    Check(UploadedColourIs(statue, linear, {lampChroma * peak, peak, peak}) &&
+              UploadedColourIs(statue, {true, 2.0f}, {2.0f * lampChroma * peak, 2.0f * peak, 2.0f * peak}),
+          "a point light brighter than 8, such as the 359 of the statue in Darnassus's Temple of the Moon, scatters "
+          "at 8 in its own hue, times LocalLightIntensity, so its glow no longer whites out the fog around it");
     const LocalPointLight torch = ColouredLightFixture(0.0f, 1.0f, 0.5f, 0.25f);
     Check(UploadedColourIs(torch, linear, {1.0f, std::pow(0.5f, kLinearGamma), std::pow(0.25f, kLinearGamma)}) &&
               UploadedColourIs(torch, {true, 2.0f},
                                {2.0f, 2.0f * std::pow(0.5f, kLinearGamma), 2.0f * std::pow(0.25f, kLinearGamma)}),
           "a point light no brighter than 1 keeps the gamma 2.2 decode, times LocalLightIntensity");
-    Check(UploadedColourIs(statue, gamma, {kStatueRed, kStatueGreen, kStatueGreen}),
-          "with ColorSpace=0 the captured colour is uploaded unchanged");
+    Check(UploadedColourIs(torch, gamma, {1.0f, 0.5f, 0.25f}) &&
+              UploadedColourIs(statue, gamma, {lampRatio * peak, peak, peak}),
+          "with ColorSpace=0 the captured colour is uploaded unchanged up to the same peak of 8");
 
     const float camera[3] = {};
     const LocalPointLight dim = ColouredLightFixture(0.0f, 0.5f, 0.5f, 0.5f);

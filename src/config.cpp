@@ -67,27 +67,30 @@ struct BoolSetting
 const IntSetting kIntSettings[] = {
     {"Quality", &Config::quality, 1, 3},     {"StockFog", &Config::stockFog, 0, 1},
     {"DataMode", &Config::dataMode, 0, 1},   {"ColorSpace", &Config::colorSpace, 0, 1},
-    {"DebugView", &Config::debugView, 0, 4}, {"LogLevel", &Config::logLevel, 0, 2},
+    {"DebugView", &Config::debugView, 0, 5}, {"LogLevel", &Config::logLevel, 0, 2},
     {"ClassicPhase", &Config::classicPhase, 0, 1},
     {"OutlandClassicFog", &Config::outlandClassicFog, 0, 1},
     {"NorthrendClassicFog", &Config::northrendClassicFog, 0, 1},
 };
 
-const IntSetting kLookIntSettings[] = {
-    {"ForeverGlow", &Config::foreverGlow, 0, 1},
-};
-
 const FloatSetting kLookFloatSettings[] = {
     {"ColorGrading", &Config::colorGrading, 0.0f, 1.0f},
+    {"WorldBrightness", &Config::worldBrightness, 0.0f, 1.0f},
+    {"WorldContrast", &Config::worldContrast, 0.0f, 1.0f},
+    {"WorldGamma", &Config::worldGamma, kMinWorldGamma, kMaxWorldGamma},
+    {"ScreenBrightness", &Config::screenBrightness, 0.0f, 1.0f},
+    {"ScreenContrast", &Config::screenContrast, 0.0f, 1.0f},
+    {"ScreenGamma", &Config::screenGamma, kMinWorldGamma, kMaxWorldGamma},
 };
 
 const IntSetting kWaterIntSettings[] = {
     {"WaterQuality", &Config::waterQuality, 1, 3},
-    {"WaterDebugView", &Config::waterDebugView, 0, 6},
+    {"WaterDebugView", &Config::waterDebugView, 0, 7},
 };
 
 const FloatSetting kFloatSettings[] = {
     {"Density", &Config::density, 0.0f, 10.0f},
+    {"GrassWindStrength", &Config::grassWindStrength, 0.0f, 5.0f},
     {"AzerothDensity", &Config::azerothDensity, 0.0f, 10.0f},
     {"OutlandDensity", &Config::outlandDensity, 0.0f, 10.0f},
     {"NorthrendDensity", &Config::northrendDensity, 0.0f, 10.0f},
@@ -116,7 +119,7 @@ const FloatSetting kFloatSettings[] = {
     {"NoiseAmount", &Config::noiseAmount, 0.0f, 1.0f},
     {"NoiseScale", &Config::noiseScale, 0.001f, 1.0f},
     {"NoiseWindSpeed", &Config::noiseWindSpeed, 0.0f, 10.0f},
-    {"GodRays", &Config::godRays, 0.0f, 4.0f},
+    {"GodRays", &Config::godRays, 0.0f, 8.0f},
     {"FarClipMax", &Config::farClipMax, 0.0f, kEngineFarClipMax},
     {"MaxDistance", &Config::maxDistance, 200.0f, 5000.0f},
     {"Temporal", &Config::temporal, 0.0f, 0.97f},
@@ -126,13 +129,19 @@ const FloatSetting kWaterFloatSettings[] = {
     {"WaterWaves", &Config::waterWaves, 0.0f, 2.0f},
     {"WaterWind", &Config::waterWind, 0.5f, 10.0f},
     {"WaterFoam", &Config::waterFoam, 0.0f, 2.0f},
+    {"WaterRiverFoam", &Config::waterRiverFoam, 0.0f, 4.0f},
     {"WaterReflections", &Config::waterReflections, 0.0f, 2.0f},
     {"WaterReflectionWaviness", &Config::waterReflectionWaviness, 0.0f, 1.0f},
     {"WaterSpecular", &Config::waterSpecular, 0.0f, 4.0f},
     {"WaterMoonGlint", &Config::waterMoonGlint, 0.0f, 10.0f},
+    {"WaterGlintWidth", &Config::waterGlintWidth, 0.0f, 10.0f},
     {"WaterClarity", &Config::waterClarity, 0.25f, 4.0f},
     {"WaterZoneColors", &Config::waterZoneColors, 0.0f, 1.0f},
+    {"WaterFlow", &Config::waterFlow, 0.0f, 2.0f},
     {"WaterRipples", &Config::waterRipples, 0.0f, 2.0f},
+    {"UnderwaterDensity", &Config::underwaterDensity, 0.0f, 4.0f},
+    {"UnderwaterBrightness", &Config::underwaterBrightness, 0.0f, 4.0f},
+    {"UnderwaterSun", &Config::underwaterSun, 0.0f, 4.0f},
 };
 
 const BoolSetting kBoolSettings[] = {
@@ -141,19 +150,24 @@ const BoolSetting kBoolSettings[] = {
     {"LiquidDepth", &Config::liquidDepth},           {"SunMarker", &Config::sunMarker},
     {"Water", &Config::water},                       {"Multisampling", &Config::multisampling},
     {"DxvkAmdVendor", &Config::dxvkAmdVendor},       {"ClassicNoise", &Config::classicNoise},
-    {"TransparentFog", &Config::transparentFog},
+    {"TransparentFog", &Config::transparentFog},     {"GrassWind", &Config::grassWind},
+    {"GrassParting", &Config::grassParting},
 };
 
 const BoolSetting kWaterBoolSettings[] = {
     {"WaterClientSplashes", &Config::waterClientSplashes},
+    {"UnderwaterMedium", &Config::underwaterMedium},
+    {"UnderwaterBlur", &Config::underwaterBlur},
+};
+
+const BoolSetting kLookBoolSettings[] = {
+    {"ScreenImageFollowsWorld", &Config::screenImageFollowsWorld},
 };
 
 template <typename Visit>
 void ForEachIntSetting(Visit visit)
 {
     for (const IntSetting& s : kIntSettings)
-        visit(s);
-    for (const IntSetting& s : kLookIntSettings)
         visit(s);
     for (const IntSetting& s : kWaterIntSettings)
         visit(s);
@@ -176,6 +190,8 @@ void ForEachBoolSetting(Visit visit)
     for (const BoolSetting& s : kBoolSettings)
         visit(s);
     for (const BoolSetting& s : kWaterBoolSettings)
+        visit(s);
+    for (const BoolSetting& s : kLookBoolSettings)
         visit(s);
 }
 
@@ -545,9 +561,9 @@ bool SameFogSettings(const Config& a, const Config& b)
 
 bool SameLiveSettings(const Config& a, const Config& b)
 {
-    return SameFogSettings(a, b) && SameValues(kLookIntSettings, a, b) && SameValues(kLookFloatSettings, a, b) &&
+    return SameFogSettings(a, b) && SameValues(kLookFloatSettings, a, b) &&
            SameValues(kWaterIntSettings, a, b) && SameValues(kWaterFloatSettings, a, b) &&
-           SameValues(kWaterBoolSettings, a, b);
+           SameValues(kWaterBoolSettings, a, b) && SameValues(kLookBoolSettings, a, b);
 }
 
 std::string SettingChanges(const Config& before, const Config& after)

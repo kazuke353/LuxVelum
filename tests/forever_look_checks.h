@@ -18,22 +18,19 @@ constexpr uintptr_t kGlowPassVtableValues[kGlowPasses] = {kGlowFirstPassVtableVa
 constexpr int kCompositePass = 2;
 constexpr int kClearViewList = 0;
 constexpr int kUnderwaterList = 1;
+constexpr uint8_t kClientUnderwaterBlur = 0x54;
+constexpr uint8_t kDrunkBlur = 0x90;
 constexpr int kPassLists = 2;
 constexpr int kColourAlpha = 3;
 constexpr uint8_t kBlurByte = 40;
 constexpr uint8_t kOtherPassAlpha = 200;
 constexpr uint8_t kClientGlowByte = 102;
 constexpr uint8_t kWrappedClientGlowByte = 24;
-constexpr uint8_t kForeignGlowByte = 77;
 constexpr uint8_t kUntouchedGlowByte = 90;
-constexpr uint8_t kHalfWayFromClientToZero = 51;
-constexpr uint8_t kSaturatedGlowByte = 255;
 constexpr float kGlowByteScale = 255.0f;
 constexpr float kFullCoverage = 1.0f;
 constexpr float kThreeQuarterCoverage = 0.75f;
 constexpr float kHalfCoverage = 0.5f;
-constexpr float kForeverContinentGlow = 0.0f;
-constexpr float kAboveOneGlow = 1.3f;
 constexpr int kMaxGuardRanges = 64;
 constexpr size_t kCallDisplacementOffset = 1;
 constexpr size_t kCallDisplacementSize = 4;
@@ -182,25 +179,23 @@ void SyntheticCurve(float* curve)
         curve[i] = std::pow(static_cast<float>(i) / (kGradingCurveEntries - 1), kSyntheticCurveGamma);
 }
 
-ForeverLook LookAt(float coverage, float foreverGlow, const float* curve)
+ForeverLook LookAt(float coverage, const float* curve)
 {
     ForeverLook look;
     look.valid = true;
     look.coverage = coverage;
-    look.hasGlow = true;
-    look.glow = foreverGlow;
     look.hasGradingCurve = true;
     std::memcpy(look.gradingCurve, curve, sizeof(look.gradingCurve));
     return look;
 }
 
-ForeverLookFrame GlowFrame(const FakeGlowGraph& graph, float coverage, float foreverGlow)
+ForeverLookFrame GlowFrame(const FakeGlowGraph& graph, float coverage)
 {
     float identity[kGradingCurveEntries];
     IdentityCurve(identity);
     ForeverLookFrame frame;
     frame.effects = graph.GlowCurrent();
-    frame.look = LookAt(coverage, foreverGlow, identity);
+    frame.look = LookAt(coverage, identity);
     return frame;
 }
 
@@ -208,13 +203,6 @@ void UseNoForeverLook()
 {
     const ForeverLookFrame none = {};
     vf_test_use_forever_look_frame(&none);
-}
-
-void UseForeverGlow(bool on)
-{
-    Config cfg = {};
-    cfg.foreverGlow = on ? 1 : 0;
-    vf_test_set_config(&cfg);
 }
 
 struct GlowRun
@@ -234,9 +222,10 @@ struct GlowRun
     }
 };
 
-GlowRun RunGlowFrame(FakeGlowGraph& graph, const ForeverLookFrame& frame, bool foreverGlow)
+GlowRun RunGlowFrame(FakeGlowGraph& graph, const ForeverLookFrame& frame)
 {
-    UseForeverGlow(foreverGlow);
+    const Config defaults = {};
+    vf_test_set_config(&defaults);
     vf_test_use_forever_look_frame(&frame);
     vf_test_forever_look_world_done();
     GlowRun run;
@@ -254,34 +243,6 @@ void PrintGlowRun(const char* what, const GlowRun& run)
     std::printf("     %s: glow bytes %u/%u during the frame, %u/%u after it; delivered %s %.4f\n", what,
                 run.duringFrame[0], run.duringFrame[1], run.afterFrame[0], run.afterFrame[1],
                 run.delivered ? "yes" : "no", run.deliveredAmount);
-}
-
-void CheckForeverGlowWritesAndRestores()
-{
-    FakeGlowGraph graph(kClientGlowByte);
-    const GlowRun run = RunGlowFrame(graph, GlowFrame(graph, kFullCoverage, kForeverContinentGlow), true);
-    PrintGlowRun("ForeverGlow=1, Forever glow 0, full coverage", run);
-    Check(run.WroteBoth(0) && graph.OtherColoursUntouched(),
-          "ForeverGlow=1 under full Classic coverage writes the Forever glow as the alpha of the glow composite's "
-          "colour in both pass lists and leaves every other colour byte alone");
-    Check(run.RestoredBoth(kClientGlowByte), "the frame end gives both pass lists the client's glow byte back");
-    Check(run.delivered && run.deliveredAmount == 0.0f,
-          "GlowCompensation receives the byte the glow composite gets (0), not the client's DayNight glow");
-}
-
-void CheckForeignGlowByteSurvives()
-{
-    FakeGlowGraph graph(kClientGlowByte);
-    UseForeverGlow(true);
-    const ForeverLookFrame frame = GlowFrame(graph, kFullCoverage, kForeverContinentGlow);
-    vf_test_use_forever_look_frame(&frame);
-    vf_test_forever_look_world_done();
-    graph.SetGlowByte(kUnderwaterList, kForeignGlowByte);
-    vf_test_hook_frame_end();
-    std::printf("     after a foreign write to the underwater list: glow bytes %u/%u\n",
-                graph.GlowByte(kClearViewList), graph.GlowByte(kUnderwaterList));
-    Check(graph.GlowByte(kClearViewList) == kClientGlowByte && graph.GlowByte(kUnderwaterList) == kForeignGlowByte,
-          "the frame end restores only bytes that still hold the DLL's value; a byte written by someone else survives");
 }
 
 struct BrokenGraph
@@ -306,72 +267,34 @@ const BrokenGraph kBrokenGraphs[] = {
      [](FakeGlowGraph& graph, ForeverLookFrame&) { graph.DropComposite(kUnderwaterList); }},
 };
 
-void CheckNoWriteWithoutTheGlowComposite()
+void CheckNoGlowReadWithoutTheGlowComposite()
 {
     bool untouched = true;
     for (const BrokenGraph& broken : kBrokenGraphs)
     {
         FakeGlowGraph graph(kClientGlowByte);
-        ForeverLookFrame frame = GlowFrame(graph, kFullCoverage, kForeverContinentGlow);
+        ForeverLookFrame frame = GlowFrame(graph, kFullCoverage);
         broken.breakGraph(graph, frame);
-        const GlowRun run = RunGlowFrame(graph, frame, true);
+        const GlowRun run = RunGlowFrame(graph, frame);
         const bool left = run.WroteBoth(kClientGlowByte) && run.RestoredBoth(kClientGlowByte) && !run.delivered;
         if (!left)
             PrintGlowRun(broken.what, run);
         untouched = untouched && left;
     }
     Check(untouched,
-          "no glow byte is written while the death effect or no effect is current, or when the glow effect's "
+          "no glow byte is reported while the death effect or no effect is current, or when the glow effect's "
           "vtable, a composite pass vtable, a pass count, a pass array or a composite entry does not match the "
-          "client's");
-}
-
-struct CoverageCase
-{
-    float coverage;
-    float foreverGlow;
-    bool valid;
-    bool hasGlow;
-    uint8_t expected;
-};
-
-void CheckGlowFadesWithClassicCoverage()
-{
-    const CoverageCase cases[] = {
-        {kFullCoverage, kForeverContinentGlow, true, true, 0},
-        {kThreeQuarterCoverage, kForeverContinentGlow, true, true, kHalfWayFromClientToZero},
-        {kHalfCoverage, kForeverContinentGlow, true, true, kClientGlowByte},
-        {kFullCoverage, kForeverContinentGlow, false, true, kClientGlowByte},
-        {kFullCoverage, kForeverContinentGlow, true, false, kClientGlowByte},
-        {kFullCoverage, kAboveOneGlow, true, true, kSaturatedGlowByte},
-    };
-    bool faded = true;
-    for (const CoverageCase& c : cases)
-    {
-        FakeGlowGraph graph(kClientGlowByte);
-        ForeverLookFrame frame = GlowFrame(graph, c.coverage, c.foreverGlow);
-        frame.look.valid = c.valid;
-        frame.look.hasGlow = c.hasGlow;
-        const GlowRun run = RunGlowFrame(graph, frame, true);
-        std::printf("     coverage %.2f, Forever glow %.2f%s%s: glow byte %u (expected %u), compensation %.4f\n",
-                    c.coverage, c.foreverGlow, c.valid ? "" : ", no Classic inputs",
-                    c.hasGlow ? "" : ", no Classic glow", run.duringFrame[0], c.expected, run.deliveredAmount);
-        faded = faded && run.WroteBoth(c.expected) && run.RestoredBoth(kClientGlowByte) && run.delivered &&
-                std::fabs(run.deliveredAmount - c.expected / kGlowByteScale) < kDeliveredGlowTolerance;
-    }
-    Check(faded,
-          "the glow byte blends from the client's to Forever's as Classic coverage rises from 0.5 to 1, keeps the "
-          "client's without Classic inputs or glow, and clamps a Forever glow above 1 to 255 instead of wrapping");
+          "client's, and the glow bytes stay the client's");
 }
 
 void CheckCompensationTakesTheDeliveredByte()
 {
     FakeGlowGraph graph(kWrappedClientGlowByte);
-    const GlowRun run = RunGlowFrame(graph, GlowFrame(graph, kFullCoverage, kForeverContinentGlow), false);
-    PrintGlowRun("ForeverGlow=0 with a client glow of 1.1 (byte 24)", run);
+    const GlowRun run = RunGlowFrame(graph, GlowFrame(graph, kFullCoverage));
+    PrintGlowRun("a client glow of 1.1 (byte 24)", run);
     Check(run.WroteBoth(kWrappedClientGlowByte) && run.RestoredBoth(kWrappedClientGlowByte) && run.delivered &&
               std::fabs(run.deliveredAmount - kWrappedClientGlowByte / kGlowByteScale) < kDeliveredGlowTolerance,
-          "with ForeverGlow=0 the glow byte is left alone and GlowCompensation takes the delivered byte / 255 (24 "
+          "the glow byte is left alone and GlowCompensation takes the delivered byte / 255 (24 "
           "when a client glow of 1.1 wraps), not the clamped DayNight glow 1.0");
 }
 
@@ -381,26 +304,68 @@ bool Delivered()
     return vf_test_delivered_glow(&amount) != 0;
 }
 
+bool BlurIs(FakeGlowGraph& graph, uint8_t value)
+{
+    for (int list = 0; list < kPassLists; ++list)
+        for (int channel = 0; channel < kColourAlpha; ++channel)
+            if (graph.Composite(list).colour[channel] != value)
+                return false;
+    return true;
+}
+
+bool BlurAfterAWorld(uint8_t delivered, bool inLiquid, const Config& cfg, uint8_t expected)
+{
+    FakeGlowGraph graph(kUntouchedGlowByte);
+    for (int list = 0; list < kPassLists; ++list)
+        std::memset(graph.Composite(list).colour, delivered, kColourAlpha);
+    vf_test_set_config(&cfg);
+    ForeverLookFrame frame = GlowFrame(graph, kFullCoverage);
+    frame.cameraInLiquid = inLiquid;
+    vf_test_use_forever_look_frame(&frame);
+    vf_test_forever_look_world_done();
+    vf_test_hook_frame_end();
+    return BlurIs(graph, expected) && graph.BothLists(kUntouchedGlowByte);
+}
+
+void CheckTheClientsUnderwaterBlurIsDropped()
+{
+    const Config modern = {};
+    Config keepsBlur;
+    keepsBlur.underwaterBlur = true;
+    Config clientWater;
+    clientWater.underwaterMedium = false;
+    Check(BlurAfterAWorld(kClientUnderwaterBlur, true, modern, 0) &&
+              BlurAfterAWorld(kClientUnderwaterBlur, false, modern, kClientUnderwaterBlur) &&
+              BlurAfterAWorld(kClientUnderwaterBlur, true, keepsBlur, kClientUnderwaterBlur) &&
+              BlurAfterAWorld(kClientUnderwaterBlur, true, clientWater, kClientUnderwaterBlur) &&
+              BlurAfterAWorld(kDrunkBlur, true, modern, kDrunkBlur),
+          "under water the client's own blur is dropped and its glow kept, but not above water, with UnderwaterBlur=1, "
+          "with UnderwaterMedium=0 or where a stronger blur such as a drunk character's replaced it");
+    const Config defaults = {};
+    vf_test_set_config(&defaults);
+    UseNoForeverLook();
+}
+
 void CheckFrameEndWithoutWorldDone()
 {
     FakeGlowGraph graph(kUntouchedGlowByte);
-    UseForeverGlow(true);
-    const ForeverLookFrame frame = GlowFrame(graph, kFullCoverage, kForeverContinentGlow);
+    const Config defaults = {};
+    vf_test_set_config(&defaults);
+    const ForeverLookFrame frame = GlowFrame(graph, kFullCoverage);
     vf_test_use_forever_look_frame(&frame);
     vf_test_hook_frame_end();
-    const bool untouchedWithoutWorldDone = graph.BothLists(kUntouchedGlowByte);
     const bool deliveredWithoutWorldDone = Delivered();
     vf_test_forever_look_world_done();
-    const bool fedAtWorldDone = graph.BothLists(0);
+    const bool deliveredAtWorldDone = Delivered();
     vf_test_hook_frame_end();
-    vf_test_hook_frame_end();
-    std::printf("     frame end alone: glow bytes %s; after world done, frame end and another frame end: %u/%u\n",
-                untouchedWithoutWorldDone ? "untouched" : "written", graph.GlowByte(kClearViewList),
+    const bool deliveredAfterFrameEnd = Delivered();
+    std::printf("     delivered glow: frame end alone %s, at world done %s, after its frame end %s; glow bytes %u/%u\n",
+                deliveredWithoutWorldDone ? "yes" : "no", deliveredAtWorldDone ? "yes" : "no",
+                deliveredAfterFrameEnd ? "yes" : "no", graph.GlowByte(kClearViewList),
                 graph.GlowByte(kUnderwaterList));
-    Check(untouchedWithoutWorldDone && !deliveredWithoutWorldDone && fedAtWorldDone &&
-              graph.BothLists(kUntouchedGlowByte) && !Delivered(),
-          "a frame end without a world done writes no glow byte into a graph the DLL could feed and reports no "
-          "delivered glow, and a second frame end after a fed frame changes nothing");
+    Check(!deliveredWithoutWorldDone && deliveredAtWorldDone && !deliveredAfterFrameEnd &&
+              graph.BothLists(kUntouchedGlowByte),
+          "the glow byte is reported from the world done to the frame end only, and no glow byte is ever written");
 }
 
 struct PatchedRange
@@ -445,7 +410,7 @@ void CheckGuardsCompareOnlyUnpatchedBytes()
     }
     std::printf("     %d Forever look guard ranges\n", count);
     Check(disjoint && tailGuarded,
-          "the Forever glow and grading guards compare only bytes that no hook patches, starting right after the "
+          "the glow-read and grading guards compare only bytes that no hook patches, starting right after the "
           "patched FFX end call, so they still match once the engine hooks are installed");
 }
 
@@ -454,30 +419,57 @@ bool ListsOnce(const std::vector<std::string>& lines, const char* line)
     return std::count(lines.begin(), lines.end(), std::string(line)) == 1;
 }
 
+bool ListsKeyOnce(const std::vector<std::string>& lines, const std::string& key)
+{
+    const std::string prefix = key + "=";
+    return std::count_if(lines.begin(), lines.end(), [&](const std::string& line) {
+               return line.compare(0, prefix.size(), prefix) == 0;
+           }) == 1;
+}
+
 void CheckLookSettings(const std::wstring& outDir, const std::wstring& shippedIni)
 {
     ConfigStore shipped;
     shipped.Load(NarrowPath(shippedIni));
     const std::string text = ReadText(shippedIni);
     const std::vector<std::string> lines = water_settings_checks::IniLines(text);
-    Check(shipped.Get().foreverGlow == 0 && shipped.Get().colorGrading == 0.5f && Config().colorGrading == 0.0f &&
-              ListsOnce(lines, "ForeverGlow=0") && ListsOnce(lines, "ColorGrading=0.5") &&
-              text.find("; 1 = the modern client's glow amount") != std::string::npos &&
+    Check(shipped.Get().colorGrading == 1.0f && Config().colorGrading == 0.0f &&
+              ListsOnce(lines, "ColorGrading=1") && text.find("ForeverGlow") == std::string::npos &&
               text.find("; Strength of the modern client's colour curve") != std::string::npos,
-          "the shipped INI keeps ForeverGlow off and grades at ColorGrading=0.5, the built-in default keeps grading "
-          "off, and the INI documents both");
+          "the shipped INI grades at ColorGrading=1 and documents it, the built-in default keeps grading off, and "
+          "the retired ForeverGlow is gone");
 
     const std::wstring lookIni = FullPath(outDir + L"\\look.ini");
     CopyFileW(shippedIni.c_str(), lookIni.c_str(), FALSE);
-    WritePrivateProfileStringW(L"Luxvelum", L"ForeverGlow", L"3", lookIni.c_str());
+    WritePrivateProfileStringW(L"Luxvelum", L"ForeverGlow", L"1", lookIni.c_str());
     WritePrivateProfileStringW(L"Luxvelum", L"ColorGrading", L"2.5", lookIni.c_str());
     ConfigStore store;
     store.Load(NarrowPath(lookIni));
-    Check(store.Get().foreverGlow == 1 && store.Get().colorGrading == 1.0f,
-          "ForeverGlow and ColorGrading are clamped to 0..1 when read");
+    Check(store.Get().colorGrading == 1.0f, "ColorGrading is clamped to 0..1 when read");
+
+    const Config builtIn;
+    Check(IsNeutral(WorldImageFromSettings(builtIn.worldBrightness, builtIn.worldContrast, builtIn.worldGamma)) &&
+              ListsKeyOnce(lines, "WorldBrightness") && ListsKeyOnce(lines, "WorldContrast") &&
+              ListsKeyOnce(lines, "WorldGamma") && text.find("; Gamma of the 3D view") != std::string::npos,
+          "the built-in world image settings leave the image unchanged, and the shipped INI lists and documents them");
+    Check(builtIn.screenImageFollowsWorld &&
+              IsNeutral(WorldImageFromSettings(builtIn.screenBrightness, builtIn.screenContrast,
+                                               builtIn.screenGamma)) &&
+              ListsKeyOnce(lines, "ScreenImageFollowsWorld") && ListsKeyOnce(lines, "ScreenBrightness") &&
+              ListsKeyOnce(lines, "ScreenContrast") && ListsKeyOnce(lines, "ScreenGamma"),
+          "the login and loading screens follow the world by default, their own settings start neutral, and the "
+          "shipped INI lists them");
+    WritePrivateProfileStringW(L"Luxvelum", L"ScreenGamma", L"0.1", lookIni.c_str());
+    WritePrivateProfileStringW(L"Luxvelum", L"WorldBrightness", L"-1", lookIni.c_str());
+    WritePrivateProfileStringW(L"Luxvelum", L"WorldContrast", L"3", lookIni.c_str());
+    WritePrivateProfileStringW(L"Luxvelum", L"WorldGamma", L"9", lookIni.c_str());
+    ConfigStore clamped;
+    clamped.Load(NarrowPath(lookIni));
+    Check(clamped.Get().worldBrightness == 0.0f && clamped.Get().worldContrast == 1.0f &&
+              clamped.Get().worldGamma == kMaxWorldGamma && clamped.Get().screenGamma == kMinWorldGamma,
+          "WorldBrightness and WorldContrast are clamped to 0..1, WorldGamma and ScreenGamma to 0.3..2.8 when read");
 
     Config edited = store.Get();
-    edited.foreverGlow = 0;
     edited.colorGrading = 0.35f;
     const std::string changes = SettingChanges(store.Get(), edited);
     store.Apply(edited);
@@ -486,20 +478,32 @@ void CheckLookSettings(const std::wstring& outDir, const std::wstring& shippedIn
     reloaded.Load(NarrowPath(lookIni));
     const std::vector<std::string> savedLines = water_settings_checks::IniLines(ReadText(lookIni));
     std::printf("     the window's change logs \"%s\"\n", changes.c_str());
-    Check(saved && changes == "ForeverGlow 1 -> 0, ColorGrading 1 -> 0.35" && reloaded.Get().foreverGlow == 0 &&
-              reloaded.Get().colorGrading == 0.35f && ListsOnce(savedLines, "ForeverGlow=0") &&
+    Check(saved && changes == "ColorGrading 1 -> 0.35" && reloaded.Get().colorGrading == 0.35f &&
               ListsOnce(savedLines, "ColorGrading=0.35") && SameFogSettings(shipped.Get(), reloaded.Get()),
-          "ForeverGlow and ColorGrading changes are logged, saved and reloaded, and leave the fog history alone");
+          "a ColorGrading change is logged, saved and reloaded, leaves the fog history alone, and a player's old "
+          "ForeverGlow line changes nothing");
 }
 
-void CheckForeverGlow()
+void CheckWorldContrastKeepsShadows()
 {
-    CheckForeverGlowWritesAndRestores();
-    CheckForeignGlowByteSurvives();
-    CheckNoWriteWithoutTheGlowComposite();
-    CheckGlowFadesWithClassicCoverage();
+    const float contrast = WorldImageFromSettings(kNeutralWorldBrightness, 0.6f, kNeutralWorldGamma).contrast;
+    const float nightShade = ContrastedWorldChannel(0.05f, contrast);
+    const float pivotSlope =
+        (ContrastedWorldChannel(0.501f, contrast) - ContrastedWorldChannel(0.499f, contrast)) / 0.002f;
+    std::printf("     WorldContrast=0.6: shade 0.05 -> %.4f, slope at mid grey %.3f (factor %.3f)\n", nightShade,
+                pivotSlope, contrast);
+    Check(ContrastedWorldChannel(0.0f, contrast) == 0.0f && ContrastedWorldChannel(1.0f, contrast) == 1.0f &&
+              nightShade > 0.02f && nightShade < 0.05f && std::fabs(pivotSlope - contrast) < 0.01f,
+          "a higher WorldContrast keeps black and white where they are and dark night shades above black, with the "
+          "same slope at mid grey");
+}
+
+void CheckGlowByteRead()
+{
+    CheckNoGlowReadWithoutTheGlowComposite();
     CheckCompensationTakesTheDeliveredByte();
     CheckFrameEndWithoutWorldDone();
+    CheckTheClientsUnderwaterBlurIsDropped();
     CheckGuardsCompareOnlyUnpatchedBytes();
     UseNoForeverLook();
     Config defaults = {};
@@ -554,14 +558,16 @@ void PrepareClearableTarget(IDirect3DDevice9* dev)
     dev->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
 }
 
-float ReferenceGraded(int code, const float* curve, float strength)
+float ReferenceGraded(int code, const float* curve, float strength,
+                      const WorldImageAdjustment& image = WorldImageAdjustment())
 {
     const float x = code / kGlowByteScale;
     const float position = x * (kGradingCurveEntries - 1);
     const int lower = static_cast<int>(std::floor(position));
     const int upper = std::min(lower + 1, kGradingCurveEntries - 1);
     const float graded = curve[lower] + (curve[upper] - curve[lower]) * (position - lower);
-    return kGlowByteScale * (x + (graded - x) * strength);
+    const float blended = x + (graded - x) * strength;
+    return kGlowByteScale * (IsNeutral(image) ? blended : AdjustedWorldChannel(blended, image));
 }
 
 int ChannelOf(const unsigned char* bgra, int channel)
@@ -616,20 +622,22 @@ bool StripeBlockWithin(const D3DVIEWPORT9& area, int code, UINT row, const D3DVI
 }
 
 void AddStripeBlocks(CurveMatch& match, const Image& image, const D3DVIEWPORT9& area, UINT row, const float* curve,
-                     float strength, const D3DVIEWPORT9& within)
+                     float strength, const D3DVIEWPORT9& within,
+                     const WorldImageAdjustment& adjustment = WorldImageAdjustment())
 {
     const UINT width = StripeWidth(area);
     for (int code = 0; code < kCodes; ++code)
         if (StripeBlockWithin(area, code, row, within))
             for (int channel = 0; channel < 3; ++channel)
                 match.AddBlock(image, area.X + code * width, row - kStripeBlockRows / 2, width, kStripeBlockRows,
-                               channel, ReferenceGraded(StripeCode(code, channel), curve, strength));
+                               channel, ReferenceGraded(StripeCode(code, channel), curve, strength, adjustment));
 }
 
-CurveMatch CompareStripes(const Image& image, const D3DVIEWPORT9& area, UINT row, const float* curve, float strength)
+CurveMatch CompareStripes(const Image& image, const D3DVIEWPORT9& area, UINT row, const float* curve, float strength,
+                          const WorldImageAdjustment& adjustment = WorldImageAdjustment())
 {
     CurveMatch match;
-    AddStripeBlocks(match, image, area, row, curve, strength, area);
+    AddStripeBlocks(match, image, area, row, curve, strength, area, adjustment);
     return match;
 }
 
@@ -674,16 +682,20 @@ struct GradedFrameRequest
     D3DVIEWPORT9 world;
     ForeverLookFrame frame;
     float colorGrading = 1.0f;
+    float worldBrightness = kNeutralWorldBrightness;
+    float worldContrast = kNeutralWorldContrast;
+    float worldGamma = kNeutralWorldGamma;
     bool worldDone = true;
     bool throughTheWorldDoneHook = false;
     bool standInWorldName = false;
     bool standInGlow = false;
+    bool underwaterMedium = false;
 };
 
 ForeverLookFrame GradingFrame(float coverage, const float* curve)
 {
     ForeverLookFrame frame;
-    frame.look = LookAt(coverage, kForeverContinentGlow, curve);
+    frame.look = LookAt(coverage, curve);
     return frame;
 }
 
@@ -741,6 +753,10 @@ GradedFrame RenderGradedFrame(Harness& h, const GradedFrameRequest& request)
 {
     Config cfg = {};
     cfg.colorGrading = request.colorGrading;
+    cfg.worldBrightness = request.worldBrightness;
+    cfg.worldContrast = request.worldContrast;
+    cfg.worldGamma = request.worldGamma;
+    cfg.underwaterMedium = request.underwaterMedium;
     vf_test_set_config(&cfg);
     vf_test_use_forever_look_frame(&request.frame);
     GradedFrame result;
@@ -809,7 +825,7 @@ void CheckIdentityAndShippedCurves(Harness& h, const D3DVIEWPORT9& world, const 
               !CompareStandIn(full.image, world, kStandInWorldName, identity, 0.0f).WithinDitheredConversion(),
           "names the world render draws before the world is done (world text 0x4F9218) are graded with the 3D view");
     Check(full.statesKept,
-          "grading restores render, sampler, texture, shader, pixel constant c0/c1, stream, viewport, scissor, "
+          "grading restores render, sampler, texture, shader, pixel constants c0 to c2, stream, viewport, scissor, "
           "target and depth state");
 
     shippedRequest.colorGrading = kHalfStrength;
@@ -828,7 +844,8 @@ void CheckUngradedFrames(Harness& h, const D3DVIEWPORT9& world, const float* shi
 {
     const GradedFrame off = RenderGradedFrame(h, Request(world, 0.0f, shipped));
     Check(off.Draws() == 0 && StripesUngraded(off.image, world, kStripeSampleRow) && !off.after.holdsSceneCopy,
-          "ColorGrading=0 leaves the frame bit-exact, draws nothing and releases the grading copy");
+          "ColorGrading=0 with neutral world image settings leaves the frame bit-exact, draws nothing and releases "
+          "the grading copy");
 
     GradedFrameRequest noWorld = Request(world, 1.0f, shipped);
     noWorld.worldDone = false;
@@ -851,7 +868,10 @@ void CheckUngradedFrames(Harness& h, const D3DVIEWPORT9& world, const float* shi
           "the ghost (death) effect's desaturated view is not graded");
     Check(divingFrame.Draws() == 0 && StripesUngraded(divingFrame.image, world, kStripeSampleRow) &&
               std::strcmp(divingFrame.status.grading, "camera under water") == 0,
-          "the view from under water is not graded");
+          "with UnderwaterMedium=0 the view from under water is not graded");
+    diving.underwaterMedium = true;
+    const GradedFrame waterFrame = RenderGradedFrame(h, diving);
+    Check(waterFrame.Draws() == 1, "with UnderwaterMedium=1 the view from under water takes the water's own curve");
 
     GradedFrameRequest edge = Request(world, 1.0f, shipped);
     edge.frame.look.coverage = kHalfCoverage;
@@ -920,6 +940,222 @@ void CheckGradedSubRect(Harness& h, const D3DVIEWPORT9& world, const float* ship
     PrintCurveMatch("inside a 800x400 world viewport at 100,50", inside);
     Check(graded.Draws() == 1 && outsideKept && inside.WithinDitheredConversion(),
           "grading covers the saved world viewport only; pixels outside it stay bit-exact");
+}
+
+struct WorldImageCase
+{
+    const char* what;
+    float brightness;
+    float contrast;
+    float gamma;
+};
+
+const WorldImageCase kWorldImageCases[] = {
+    {"WorldBrightness=0.8", 0.8f, kNeutralWorldContrast, kNeutralWorldGamma},
+    {"WorldBrightness=0.2", 0.2f, kNeutralWorldContrast, kNeutralWorldGamma},
+    {"WorldContrast=1", kNeutralWorldBrightness, 1.0f, kNeutralWorldGamma},
+    {"WorldContrast=0", kNeutralWorldBrightness, 0.0f, kNeutralWorldGamma},
+    {"WorldGamma=1.6", kNeutralWorldBrightness, kNeutralWorldContrast, 1.6f},
+    {"WorldGamma=0.6", kNeutralWorldBrightness, kNeutralWorldContrast, 0.6f},
+};
+
+GradedFrameRequest WorldImageRequest(const D3DVIEWPORT9& world, float colorGrading, const float* curve,
+                                     const WorldImageCase& adjustment)
+{
+    GradedFrameRequest request = Request(world, colorGrading, curve);
+    request.worldBrightness = adjustment.brightness;
+    request.worldContrast = adjustment.contrast;
+    request.worldGamma = adjustment.gamma;
+    return request;
+}
+
+float MeanStripeCode(const Image& image, const D3DVIEWPORT9& area, UINT row)
+{
+    const UINT width = StripeWidth(area);
+    double sum = 0.0;
+    int count = 0;
+    for (int code = 0; code < kCodes; ++code)
+        for (int channel = 0; channel < 3; ++channel)
+        {
+            sum += ChannelOf(image.At(area.X + code * width + width / 2, row), channel);
+            ++count;
+        }
+    return static_cast<float>(sum / count);
+}
+
+void CheckWorldImageAdjustments(Harness& h, const D3DVIEWPORT9& world, const float* shipped)
+{
+    float identity[kGradingCurveEntries];
+    IdentityCurve(identity);
+    for (const WorldImageCase& adjustment : kWorldImageCases)
+    {
+        const WorldImageAdjustment image =
+            WorldImageFromSettings(adjustment.brightness, adjustment.contrast, adjustment.gamma);
+        const GradedFrame alone = RenderGradedFrame(h, WorldImageRequest(world, 0.0f, identity, adjustment));
+        const CurveMatch aloneMatch = CompareStripes(alone.image, world, kStripeSampleRow, identity, 0.0f, image);
+        const GradedFrame graded = RenderGradedFrame(h, WorldImageRequest(world, 1.0f, shipped, adjustment));
+        const CurveMatch gradedMatch = CompareStripes(graded.image, world, kStripeSampleRow, shipped, 1.0f, image);
+        PrintCurveMatch(adjustment.what, aloneMatch);
+        PrintCurveMatch(adjustment.what, gradedMatch);
+        Check(alone.Draws() == 1 && aloneMatch.WithinDitheredConversion() && graded.Draws() == 1 &&
+                  gradedMatch.WithinDitheredConversion(),
+              "the world image setting is applied to every channel code, with ColorGrading=0 and after the "
+              "Stormwind noon curve");
+    }
+
+    const GradedFrame plain = RenderGradedFrame(h, Request(world, 0.0f, identity));
+    const GradedFrame brighter = RenderGradedFrame(h, WorldImageRequest(world, 0.0f, identity, kWorldImageCases[0]));
+    const GradedFrame darker = RenderGradedFrame(h, WorldImageRequest(world, 0.0f, identity, kWorldImageCases[1]));
+    const GradedFrame lifted = RenderGradedFrame(h, WorldImageRequest(world, 0.0f, identity, kWorldImageCases[4]));
+    const float plainMean = MeanStripeCode(plain.image, world, kStripeSampleRow);
+    std::printf("     mean stripe code: %.1f as it is, %.1f brighter, %.1f darker, %.1f at gamma 1.6\n", plainMean,
+                MeanStripeCode(brighter.image, world, kStripeSampleRow),
+                MeanStripeCode(darker.image, world, kStripeSampleRow),
+                MeanStripeCode(lifted.image, world, kStripeSampleRow));
+    Check(MeanStripeCode(brighter.image, world, kStripeSampleRow) > plainMean &&
+              MeanStripeCode(darker.image, world, kStripeSampleRow) < plainMean &&
+              MeanStripeCode(lifted.image, world, kStripeSampleRow) > plainMean,
+          "higher brightness and gamma lighten the world, lower brightness darkens it");
+
+    GradedFrameRequest subRect = WorldImageRequest(world, 0.0f, identity, kWorldImageCases[0]);
+    subRect.world = kGradedSubRect;
+    const GradedFrame inSubRect = RenderGradedFrame(h, subRect);
+    const UINT width = StripeWidth(world);
+    bool outsideKept = true;
+    for (UINT y = world.Y; y < world.Y + world.Height; y += 7)
+        for (int code = 0; code < kCodes; ++code)
+        {
+            const UINT x = world.X + code * width + width / 2;
+            if (OutsideRect(x, y, kGradedSubRect))
+                for (int channel = 0; channel < 3; ++channel)
+                    outsideKept = outsideKept &&
+                                  ChannelOf(inSubRect.image.At(x, y), channel) == StripeCode(code, channel);
+        }
+    Check(inSubRect.Draws() == 1 && outsideKept,
+          "the world image settings change the world viewport only; the interface outside it stays bit-exact");
+
+    const WorldImageAdjustment brighterImage =
+        WorldImageFromSettings(kWorldImageCases[0].brightness, kWorldImageCases[0].contrast, kWorldImageCases[0].gamma);
+    GradedFrameRequest ghost = WorldImageRequest(world, 1.0f, shipped, kWorldImageCases[0]);
+    int deathEffect = 0;
+    ghost.frame.effects.death = reinterpret_cast<uintptr_t>(&deathEffect);
+    ghost.frame.effects.current = ghost.frame.effects.death;
+    const GradedFrame ghostFrame = RenderGradedFrame(h, ghost);
+    GradedFrameRequest diving = WorldImageRequest(world, 1.0f, shipped, kWorldImageCases[0]);
+    diving.frame.cameraInLiquid = true;
+    const GradedFrame divingFrame = RenderGradedFrame(h, diving);
+    const CurveMatch ghostMatch =
+        CompareStripes(ghostFrame.image, world, kStripeSampleRow, identity, 0.0f, brighterImage);
+    const CurveMatch divingMatch =
+        CompareStripes(divingFrame.image, world, kStripeSampleRow, identity, 0.0f, brighterImage);
+    std::printf("     curve uploads around the ghost and diving frames: %u, then %u\n", ghostFrame.before.curveUploads,
+                divingFrame.after.curveUploads);
+    Check(ghostFrame.Draws() == 1 && ghostMatch.WithinDitheredConversion() && divingFrame.Draws() == 1 &&
+              divingMatch.WithinDitheredConversion() &&
+              divingFrame.after.curveUploads == ghostFrame.before.curveUploads,
+          "in the ghost view and under water the world image settings still apply while the colour curve is left "
+          "out and its texture is not uploaded again");
+    Check(ghostFrame.statesKept && inSubRect.statesKept,
+          "the world image pass restores the client's state like the colour grading");
+}
+
+struct GlueScreenFrame
+{
+    Image image;
+    D3DVIEWPORT9 viewportAfter = {};
+    GradingStats before;
+    GradingStats after;
+
+    unsigned Draws() const { return after.grades - before.grades; }
+};
+
+GlueScreenFrame PresentGlueScreen(Harness& h, const D3DVIEWPORT9& screen, bool onGlueScreens,
+                                  const WorldImageCase& adjustment, const WorldImageCase* screensOwn = nullptr)
+{
+    Config cfg = {};
+    cfg.colorGrading = 1.0f;
+    cfg.worldBrightness = adjustment.brightness;
+    cfg.worldContrast = adjustment.contrast;
+    cfg.worldGamma = adjustment.gamma;
+    if (screensOwn)
+    {
+        cfg.screenImageFollowsWorld = false;
+        cfg.screenBrightness = screensOwn->brightness;
+        cfg.screenContrast = screensOwn->contrast;
+        cfg.screenGamma = screensOwn->gamma;
+    }
+    vf_test_set_config(&cfg);
+    const ForeverLookFrame noWorld;
+    vf_test_use_forever_look_frame(&noWorld);
+    vf_test_use_glue_screens(onGlueScreens ? 1 : 0);
+    GlueScreenFrame result;
+    h.BeginFrame();
+    PrepareClearableTarget(h.dev);
+    FillStripes(h.dev, screen);
+    h.dev->SetViewport(&kGradedSubRect);
+    h.dev->EndScene();
+    vf_test_grading_stats(&result.before);
+    vf_test_forever_look_at_present();
+    vf_test_grading_stats(&result.after);
+    h.dev->GetViewport(&result.viewportAfter);
+    result.image = Capture(h.dev);
+    vf_test_use_glue_screens(0);
+    return result;
+}
+
+bool SameViewport(const D3DVIEWPORT9& a, const D3DVIEWPORT9& b)
+{
+    return a.X == b.X && a.Y == b.Y && a.Width == b.Width && a.Height == b.Height && a.MinZ == b.MinZ &&
+           a.MaxZ == b.MaxZ;
+}
+
+void CheckGlueScreens(Harness& h, const D3DVIEWPORT9& screen)
+{
+    float identity[kGradingCurveEntries];
+    IdentityCurve(identity);
+    const WorldImageCase& brighter = kWorldImageCases[0];
+    const WorldImageAdjustment image = WorldImageFromSettings(brighter.brightness, brighter.contrast, brighter.gamma);
+    const GlueScreenFrame glue = PresentGlueScreen(h, screen, true, brighter);
+    const CurveMatch glueMatch = CompareStripes(glue.image, screen, kStripeSampleRow, identity, 0.0f, image);
+    const UINT belowTheSubRect = kGradedSubRect.Y + kGradedSubRect.Height + 20;
+    const CurveMatch outsideMatch = CompareStripes(glue.image, screen, belowTheSubRect, identity, 0.0f, image);
+    PrintCurveMatch("login screen at WorldBrightness=0.8", glueMatch);
+    Check(glue.Draws() == 1 && glueMatch.WithinDitheredConversion() && outsideMatch.WithinDitheredConversion(),
+          "on the login, character and loading screens the world image settings change the whole back buffer at "
+          "Present, interface included, whatever viewport the client left");
+    Check(SameViewport(glue.viewportAfter, kGradedSubRect),
+          "the login screen pass gives the client back its viewport");
+
+    const GlueScreenFrame inGame = PresentGlueScreen(h, screen, false, brighter);
+    const WorldImageCase neutralImage = {"neutral", kNeutralWorldBrightness, kNeutralWorldContrast,
+                                         kNeutralWorldGamma};
+    const GlueScreenFrame neutral = PresentGlueScreen(h, screen, true, neutralImage);
+    Check(inGame.Draws() == 0 && StripesUngraded(inGame.image, screen, kStripeSampleRow) &&
+              StripesUngraded(inGame.image, screen, belowTheSubRect),
+          "in the world nothing is drawn at Present: the interface keeps its colours");
+    Check(neutral.Draws() == 0 && StripesUngraded(neutral.image, screen, kStripeSampleRow),
+          "with neutral world image settings the login, character and loading screens are left bit-exact");
+
+    const WorldImageCase& darker = kWorldImageCases[1];
+    const GlueScreenFrame ownScreens = PresentGlueScreen(h, screen, true, darker, &brighter);
+    const CurveMatch ownMatch = CompareStripes(ownScreens.image, screen, kStripeSampleRow, identity, 0.0f, image);
+    const GlueScreenFrame neutralScreens = PresentGlueScreen(h, screen, true, darker, &neutralImage);
+    Check(ownScreens.Draws() == 1 && ownMatch.WithinDitheredConversion() && neutralScreens.Draws() == 0 &&
+              StripesUngraded(neutralScreens.image, screen, kStripeSampleRow),
+          "with ScreenImageFollowsWorld=0 the login, character and loading screens take the Screen settings, not "
+          "the World ones, and are left bit-exact when those are neutral");
+
+    const GradedFrame worldFrame = RenderGradedFrame(h, WorldImageRequest(screen, 0.0f, identity, brighter));
+    GradingStats beforePresent;
+    vf_test_grading_stats(&beforePresent);
+    vf_test_use_glue_screens(1);
+    vf_test_forever_look_at_present();
+    GradingStats afterPresent;
+    vf_test_grading_stats(&afterPresent);
+    vf_test_use_glue_screens(0);
+    Check(worldFrame.Draws() == 1 && afterPresent.grades == beforePresent.grades,
+          "a frame whose world was already graded is not graded again at Present, even with a loading screen still "
+          "shown over it");
 }
 
 void CheckCurveUploadedOnChange(Harness& h, const D3DVIEWPORT9& world, const float* shipped)
@@ -994,6 +1230,8 @@ void CheckColourGrading(Harness& h, const D3DVIEWPORT9& world, const FogData& da
     CheckCopyOfAFailedGradeReleasedWhenOff(h, world, g_shippedCurve);
     CheckGradedSubRect(h, world, g_shippedCurve);
     CheckCurveUploadedOnChange(h, world, g_shippedCurve);
+    CheckWorldImageAdjustments(h, world, g_shippedCurve);
+    CheckGlueScreens(h, world);
     CheckGradingAfterAFogException(h, world);
     CheckGradingFaultRestoresTheClient(h, world);
     Config defaults = {};
@@ -1004,16 +1242,14 @@ struct GlowHandOff
 {
     const char* what;
     uint8_t clientByte;
-    bool foreverGlow;
     bool glowEffectRuns;
     uint8_t compensatedByte;
 };
 
 const GlowHandOff kGlowHandOffs[] = {
-    {"ForeverGlow=1 under full coverage (client byte 102, Forever glow 0)", kClientGlowByte, true, true, 0},
-    {"ForeverGlow=0 with a client glow of 1.1 (byte 24)", kWrappedClientGlowByte, false, true,
-     kWrappedClientGlowByte},
-    {"ForeverGlow=0 with the ffx CVar off", kWrappedClientGlowByte, false, false, 0},
+    {"a client glow of 0.4 (byte 102)", kClientGlowByte, true, kClientGlowByte},
+    {"a client glow of 1.1 (byte 24)", kWrappedClientGlowByte, true, kWrappedClientGlowByte},
+    {"the ffx CVar off", kWrappedClientGlowByte, false, 0},
 };
 
 void PrimeDrawnGlowCompensation(Harness& h, const HookedCamera& camera, const D3DVIEWPORT9& world)
@@ -1030,12 +1266,10 @@ void PrimeDrawnGlowCompensation(Harness& h, const HookedCamera& camera, const D3
 float FogGlowThroughTheHooks(Harness& h, const Config& fog, const D3DVIEWPORT9& world, const GlowHandOff& handOff)
 {
     const HookedCamera camera = CameraOver(world);
-    Config cfg = fog;
-    cfg.foreverGlow = handOff.foreverGlow ? 1 : 0;
-    vf_test_set_config(&cfg);
+    vf_test_set_config(&fog);
     PrimeDrawnGlowCompensation(h, camera, world);
     FakeGlowGraph graph(handOff.clientByte);
-    const ForeverLookFrame frame = GlowFrame(graph, kFullCoverage, kForeverContinentGlow);
+    const ForeverLookFrame frame = GlowFrame(graph, kFullCoverage);
     vf_test_use_forever_look_frame(&frame);
     FrameInputs inputs = HookedInputs(camera, world);
     inputs.clientGlowAmount = handOff.glowEffectRuns ? kClampedDayNightGlow : 0.0f;
@@ -1064,9 +1298,8 @@ void CheckFogCompensatesTheDeliveredGlow(Harness& h, const Config& fog, const D3
     UseNoForeverLook();
     vf_test_set_config(&fog);
     Check(compensated,
-          "through the world-done hook the fog is compensated for the glow byte the composite receives (0 when "
-          "ForeverGlow feeds Forever's 0, 24/255 when a client glow of 1.1 wraps, 0 with the ffx CVar off), never "
-          "for the clamped DayNight glow 1.0");
+          "through the world-done hook the fog is compensated for the glow byte the composite receives (24/255 "
+          "when a client glow of 1.1 wraps, 0 with the ffx CVar off), never for the clamped DayNight glow 1.0");
 }
 
 void CheckColourGradingAfterReset(Harness& h, const D3DVIEWPORT9& world, unsigned uploadsBeforeReset)

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "world_image.h"
+
 #include <string>
 
 constexpr float kEngineFarClipMin = 183.333f;
@@ -75,8 +77,14 @@ struct Config
     bool classicNoise = false;
     float godRays = 0.0f;
     bool glowCompensation = true;
-    int foreverGlow = 0;
     float colorGrading = 0.0f;
+    float worldBrightness = kNeutralWorldBrightness;
+    float worldContrast = kNeutralWorldContrast;
+    float worldGamma = kNeutralWorldGamma;
+    bool screenImageFollowsWorld = true;
+    float screenBrightness = kNeutralWorldBrightness;
+    float screenContrast = kNeutralWorldContrast;
+    float screenGamma = kNeutralWorldGamma;
     float farClipMax = kFarClipMaxKeepsClientCap;
     float maxDistance = 5000.0f;
     float temporal = 0.85f;
@@ -84,6 +92,9 @@ struct Config
     bool liquidDepth = true;
     bool multisampling = true;
     bool dxvkAmdVendor = true;
+    bool grassWind = true;
+    bool grassParting = true;
+    float grassWindStrength = 1.0f;
     int debugView = 0;
     bool sunMarker = false;
     int logLevel = 1;
@@ -92,14 +103,22 @@ struct Config
     float waterWaves = 1.0f;
     float waterWind = 2.0f;
     float waterFoam = 1.0f;
+    float waterRiverFoam = 1.0f;
     float waterReflections = 1.0f;
     float waterReflectionWaviness = 0.35f;
     float waterSpecular = 1.0f;
     float waterMoonGlint = 6.0f;
+    float waterGlintWidth = 1.0f;
     float waterClarity = 1.0f;
     float waterZoneColors = 0.5f;
+    float waterFlow = 1.0f;
     float waterRipples = 0.5f;
     bool waterClientSplashes = false;
+    bool underwaterMedium = true;
+    float underwaterDensity = 1.0f;
+    float underwaterBrightness = 1.0f;
+    float underwaterSun = 1.0f;
+    bool underwaterBlur = false;
     int waterDebugView = 0;
 };
 

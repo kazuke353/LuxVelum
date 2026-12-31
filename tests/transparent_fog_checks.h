@@ -513,8 +513,10 @@ void CheckBatchFogKeepsBlendModeColours()
 
 constexpr float kObjectAhead = 50.0f;
 constexpr float kObjectTransmittanceLimit = 0.01f;
-constexpr Vec3 kObjectBesideTheNearLamp = {6.0f, 2.5f, 1.0f};
+constexpr float kObjectOpacityTolerance = 1.0e-4f;
+constexpr Vec3 kObjectBesideTheNearLamp = {8.5f, 2.5f, 1.0f};
 constexpr Vec3 kObjectAwayFromTheLamps = {60.0f, 30.0f, 0.0f};
+constexpr int kHostedLampColourTolerance = 1;
 
 float ClientFactorAt(float start, float end, float viewDepth)
 {
@@ -528,8 +530,51 @@ int ColourSum(uint32_t colour)
 
 bool FogAtObject(const StockFogFit& fit, Vec3 world, ObjectFog& fog)
 {
-    const float position[3] = {world.x, world.y, world.z};
-    return FitObjectFog(fit, position, fog);
+    const ObjectBounds bounds = {{world.x, world.y, world.z}, {world.x, world.y, world.z}, 0.0f};
+    return FitObjectFog(fit, bounds, fog);
+}
+
+void CheckLargeModelsKeepTheScreenLineUpClose()
+{
+    constexpr float kGlassRadius = 20.0f;
+    constexpr float kGlassDepth = 40.0f;
+    constexpr float kThinDensity = 0.0015f;
+    const View v;
+    const FogParams thin = HomogeneousFog(kThinDensity, 0.1f);
+    const StockFogFit fit = FitStockFog(thin, v.in, {1.0f, 0.0f});
+    const float screenOpacity = 1.0f - ClientFactorAt(fit.start, fit.end, kGlassDepth);
+    const Vec3 besideTheCamera = Add(v.eye, {1.0f, 60.0f, 0.0f});
+    const Vec3 ahead = Add(v.eye, {kGlassDepth, 0.0f, 0.0f});
+    ObjectFog byOrigin;
+    ObjectFog byCentre;
+    const bool fittedByOrigin = FogAtObject(fit, besideTheCamera, byOrigin);
+    const ObjectBounds glass = {
+        {besideTheCamera.x, besideTheCamera.y, besideTheCamera.z}, {ahead.x, ahead.y, ahead.z}, kGlassRadius};
+    const bool fittedByCentre = FitObjectFog(fit, glass, byCentre);
+    ObjectFog aheadAlone;
+    const bool fittedAhead = FogAtObject(fit, ahead, aheadAlone);
+    const float originOpacity = 1.0f - ClientFactorAt(byOrigin.start, byOrigin.end, kGlassDepth);
+    const float centreOpacity = 1.0f - ClientFactorAt(byCentre.start, byCentre.end, kGlassDepth);
+    float largestStep = 0.0f;
+    float previous = screenOpacity;
+    for (float depth = kGlassRadius; depth <= 2.0f * kGlassRadius; depth += 0.5f)
+    {
+        const Vec3 at = Add(v.eye, {depth, 0.0f, 0.0f});
+        const ObjectBounds bounds = {{at.x, at.y, at.z}, {at.x, at.y, at.z}, kGlassRadius};
+        ObjectFog fog;
+        FitObjectFog(fit, bounds, fog);
+        const float opacity = 1.0f - ClientFactorAt(fog.start, fog.end, kGlassDepth);
+        largestStep = std::fmax(largestStep, std::fabs(opacity - previous));
+        previous = opacity;
+    }
+    std::printf("     glass %.0f yd ahead whose model origin lies beside the camera: opacity %.3f by its origin, %.3f "
+                "by its centre, screen line %.3f; largest step while nearing it %.4f\n",
+                kGlassDepth, originOpacity, centreOpacity, screenOpacity, largestStep);
+    Check(fit.fogs && fittedByOrigin && originOpacity > 0.9f && fittedByCentre && fittedAhead &&
+              std::fabs(centreOpacity - aheadAlone.displayOpacity) < 0.001f && centreOpacity < 0.5f &&
+              largestStep < 0.03f,
+          "a large see-through model takes the fog at its centre, not at an origin beside the camera that drowned its "
+          "glass in fog colour (Dalaran's greenhouse), and leans smoothly to the screen's line up close");
 }
 
 void CheckObjectFogOnTheViewAxis()
@@ -623,6 +668,30 @@ void CheckObjectFogNearALamp()
     Check(fitted && nearLamp.fogs && away.fogs && ColourSum(nearLamp.colour) > ColourSum(fit.colour) &&
               ColourSum(nearLamp.colour) > ColourSum(away.colour),
           "a see-through model beside a lamp takes the brighter fog the lamp lights there, not the screen's mean");
+    ObjectFog atLamp;
+    const bool fittedAtLamp = FogAtObject(fit, Add(v.eye, kLampsAroundTheCamera[0].fromEye), atLamp);
+    FrameInputs unlit = lit;
+    LocalLightInputs& lights = unlit.localLights;
+    for (uint32_t i = 1; i < lights.pointLightCount; ++i)
+        lights.pointLights[i - 1] = lights.pointLights[i];
+    --lights.pointLightCount;
+    const StockFogFit withoutTheLamp = FitStockFog(fog, unlit, {1.0f, 0.0f, lights.pointLightCount, kFitLampPhase});
+    ObjectFog atLampWithoutIt;
+    const bool fittedWithout = FogAtObject(withoutTheLamp, Add(v.eye, kLampsAroundTheCamera[0].fromEye),
+                                           atLampWithoutIt);
+    int largestChannelDifference = 0;
+    for (int shift : {16, 8, 0})
+        largestChannelDifference =
+            std::max(largestChannelDifference, std::abs(static_cast<int>((atLamp.colour >> shift) & 0xFF) -
+                                                        static_cast<int>((atLampWithoutIt.colour >> shift) & 0xFF)));
+    std::printf("     model at the near lamp's own position: colour %06X, opacity %.3f; with that lamp gone %06X, "
+                "opacity %.3f\n",
+                atLamp.colour & 0xFFFFFFu, atLamp.displayOpacity, atLampWithoutIt.colour & 0xFFFFFFu,
+                atLampWithoutIt.displayOpacity);
+    Check(fittedAtLamp && fittedWithout && largestChannelDifference <= kHostedLampColourTolerance &&
+              std::fabs(atLamp.displayOpacity - atLampWithoutIt.displayOpacity) < kObjectOpacityTolerance,
+          "a see-through model at a lamp, like the smoke over a brazier that carries its own light, takes the fog "
+          "it would have without that lamp: its own glow does not turn the smoke pink");
 }
 
 void CheckObjectPlacement()
@@ -655,12 +724,40 @@ void CheckObjectPlacement()
               !attached && vf_test_read_m2_model_placement(nullptr, &placement) == 0,
           "the batch state's model (+0x60) gives the model's world translation (+0xE4) and camera distance squared "
           "(+0x88), and a translation that does not match that distance is not used");
+
+    struct FakeSharedData
+    {
+        unsigned char bytes[0x160] = {};
+    } fakeShared;
+    struct FakeHeader
+    {
+        unsigned char bytes[0xC0] = {};
+    } fakeHeader;
+    const uintptr_t sharedAddress = reinterpret_cast<uintptr_t>(&fakeShared);
+    const uintptr_t headerAddress = reinterpret_cast<uintptr_t>(&fakeHeader);
+    std::memcpy(fakeModel.bytes + 0x2C, &sharedAddress, sizeof(sharedAddress));
+    std::memcpy(fakeShared.bytes + 0x150, &headerAddress, sizeof(headerAddress));
+    const float quarterTurnAtTwiceTheSize[3][4] = {{0, 2, 0, 0}, {-2, 0, 0, 0}, {0, 0, 2, 0}};
+    std::memcpy(fakeModel.bytes + 0xB4, quarterTurnAtTwiceTheSize, sizeof(quarterTurnAtTwiceTheSize));
+    const float box[6] = {8.0f, -2.0f, 0.0f, 12.0f, 6.0f, 10.0f};
+    const float radius = 7.0f;
+    std::memcpy(fakeHeader.bytes + 0xA0, box, sizeof(box));
+    std::memcpy(fakeHeader.bytes + 0xB8, &radius, sizeof(radius));
+    engine::M2ModelPlacement bounded;
+    const bool readBounded = vf_test_read_m2_model_placement(&fakeState, &bounded) != 0;
+    std::printf("     bounds: centre (%.0f %.0f %.0f), radius %.0f\n", bounded.centre[0], bounded.centre[1],
+                bounded.centre[2], bounded.radius);
+    Check(placement.radius == 0.0f && placement.centre[0] == model[0] && readBounded && bounded.centre[0] == 126.0f &&
+              bounded.centre[1] == 260.0f && bounded.centre[2] == 20.0f && bounded.radius == 14.0f,
+          "the model's file header (+0x2C, +0x150) gives the middle of its bounding box in the world and its scaled "
+          "radius, and a model without one keeps its origin");
 }
 
 void CheckStockFogFit(const FogData& classic)
 {
     CheckFitAgainstTheVolumetricFog(classic);
     CheckBatchFogKeepsBlendModeColours();
+    CheckLargeModelsKeepTheScreenLineUpClose();
     CheckFitCarriesTheLocalLightGain();
     CheckObjectFogOnTheViewAxis();
     CheckObjectFogMatchesTheLinearComposite();

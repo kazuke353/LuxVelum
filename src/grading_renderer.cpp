@@ -10,7 +10,7 @@
 
 namespace
 {
-constexpr UINT kGradingConstants = 2;
+constexpr UINT kGradingConstants = 3;
 constexpr DWORD kGradingStages = 2;
 constexpr DWORD kSceneStage = 0;
 constexpr DWORD kCurveStage = 1;
@@ -222,7 +222,7 @@ bool GradingRenderer::EnsureStateBlock(IDirect3DDevice9* dev)
     return true;
 }
 
-bool GradingRenderer::EnsureCurve(IDirect3DDevice9* dev, const float* curve)
+bool GradingRenderer::EnsureCurve(IDirect3DDevice9* dev, const float* curve, bool curveUsed)
 {
     if (!m_curve)
     {
@@ -241,7 +241,7 @@ bool GradingRenderer::EnsureCurve(IDirect3DDevice9* dev, const float* curve)
             return Skip("curve texture creation failed");
         m_curveUploaded = false;
     }
-    if (m_curveUploaded && std::memcmp(m_uploadedCurve, curve, sizeof(m_uploadedCurve)) == 0)
+    if (m_curveUploaded && (!curveUsed || std::memcmp(m_uploadedCurve, curve, sizeof(m_uploadedCurve)) == 0))
         return true;
     return UploadCurve(curve) || Skip("curve texture upload failed");
 }
@@ -301,7 +301,7 @@ bool GradingRenderer::CopyWorld(IDirect3DDevice9* dev, IDirect3DSurface9* target
     return copied || Skip("scene copy failed");
 }
 
-void GradingRenderer::SetGradingState(IDirect3DDevice9* dev, const D3DVIEWPORT9& world, float strength)
+void GradingRenderer::SetGradingState(IDirect3DDevice9* dev, const D3DVIEWPORT9& world, const GradingPass& pass)
 {
     for (const RenderStateValue& renderState : kGradingRenderStates)
         dev->SetRenderState(renderState.state, renderState.value);
@@ -315,7 +315,8 @@ void GradingRenderer::SetGradingState(IDirect3DDevice9* dev, const D3DVIEWPORT9&
     BindPointSampled(dev, kCurveStage, m_curve);
     const float constants[kGradingConstants][4] = {
         {static_cast<float>(world.X), static_cast<float>(world.Y), 1.0f / world.Width, 1.0f / world.Height},
-        {strength, 0.0f, 0.0f, 0.0f},
+        {pass.curveStrength, 0.0f, 0.0f, 0.0f},
+        {pass.image.contrast, pass.image.brightness, pass.image.inverseGamma, 0.0f},
     };
     dev->SetPixelShaderConstantF(0, &constants[0][0], kGradingConstants);
 }
@@ -345,20 +346,20 @@ void GradingRenderer::RestoreBoundTargets(IDirect3DDevice9* dev, BoundTargets& b
 }
 
 void GradingRenderer::DrawGraded(IDirect3DDevice9* dev, BoundTargets& bound, const D3DVIEWPORT9& world,
-                                 float strength)
+                                 const GradingPass& pass)
 {
     CaptureBoundState(dev, bound);
     for (DWORD i = 1; i < kRenderTargets; ++i)
         if (bound.colour[i])
             dev->SetRenderTarget(i, nullptr);
     dev->SetDepthStencilSurface(nullptr);
-    SetGradingState(dev, world, strength);
+    SetGradingState(dev, world, pass);
     RaiseInjectedGradingFault();
     DrawFullscreenTriangle(dev);
 }
 
 bool GradingRenderer::GradeTarget(IDirect3DDevice9* dev, BoundTargets& bound, const D3DVIEWPORT9& world,
-                                  float strength)
+                                  const GradingPass& pass)
 {
     D3DSURFACE_DESC desc = {};
     if (!bound.colour[0])
@@ -369,17 +370,18 @@ bool GradingRenderer::GradeTarget(IDirect3DDevice9* dev, BoundTargets& bound, co
         return Skip("world viewport outside the render target");
     if (!CopyWorld(dev, bound.colour[0], desc, world))
         return false;
-    DrawGraded(dev, bound, world, strength);
+    DrawGraded(dev, bound, world, pass);
     ++m_grades;
     return true;
 }
 
-bool GradingRenderer::Grade(IDirect3DDevice9* dev, const D3DVIEWPORT9& world, const float* curve, float strength)
+bool GradingRenderer::Grade(IDirect3DDevice9* dev, const D3DVIEWPORT9& world, const float* curve,
+                            const GradingPass& pass)
 {
     m_skip = "";
     if (dev->TestCooperativeLevel() != D3D_OK)
         return Skip("device not ready");
-    if (!EnsureShaders(dev) || !EnsureStateBlock(dev) || !EnsureCurve(dev, curve))
+    if (!EnsureShaders(dev) || !EnsureStateBlock(dev) || !EnsureCurve(dev, curve, pass.curveStrength > 0.0f))
         return false;
     BoundTargets bound;
     for (DWORD i = 0; i < kRenderTargets; ++i)
@@ -388,7 +390,7 @@ bool GradingRenderer::Grade(IDirect3DDevice9* dev, const D3DVIEWPORT9& world, co
     bool graded = false;
     __try
     {
-        graded = GradeTarget(dev, bound, world, strength);
+        graded = GradeTarget(dev, bound, world, pass);
     }
     __finally
     {

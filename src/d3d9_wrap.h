@@ -32,6 +32,11 @@ bool RenderFog(FogDevice* device, const FrameInputs& in, const Config& cfg, cons
 bool RenderFog(FogDevice* device, const FrameInputs& in, const Config& cfg, FogPass pass, const char** skipReason);
 bool FogReadyToRender(FogDevice* device, const D3DVIEWPORT9& vp, const char** skipReason);
 bool RenderGodRaysAfterWorld(FogDevice* device, const char** skipReason);
+bool TakeGodRaySourceBeforeTheCharacter(FogDevice* device, const char** skipReason);
+void ForgetGodRaySourceBeforeTheCharacter(FogDevice* device);
+void StartWaterFrame(FogDevice* device);
+bool WaterWantsGroundDepth(FogDevice* device);
+bool KeepWaterGroundDepth(FogDevice* device);
 StockFogFit LastStockFogFit(FogDevice* device);
 bool AdaptiveLightingHistory(FogDevice* device);
 bool FogHistoryValid(FogDevice* device);
@@ -41,6 +46,8 @@ float DrawnFogGlowCompensation(FogDevice* device);
 bool BeginWaterPass(FogDevice* device, const FrameInputs& in, const WaterInputs& water, const Config& cfg,
                     const char** skipReason);
 void TagWaterDraw(FogDevice* device, WaterClass waterClass);
+bool ShadeUnderwaterMedium(FogDevice* device, const FrameInputs& in, const WaterInputs& water, const Config& cfg,
+                           WaterClass waterClass, const char** skipReason);
 void UntagWaterDraw(FogDevice* device);
 
 struct WaterPassEnd
@@ -66,7 +73,8 @@ struct WaterRippleStats;
 struct WaterRippleShading;
 void ReadWaterRippleStats(FogDevice* device, WaterRippleStats& out);
 void ReadWaterRippleShading(FogDevice* device, WaterRippleShading& out);
-bool GradeWorld(FogDevice* device, const D3DVIEWPORT9& world, const float* curve, float strength,
+bool GradeWorld(FogDevice* device, const D3DVIEWPORT9& world, const float* curve, const GradingPass& pass,
                 const char** skipReason);
+bool GradeBackBuffer(FogDevice* device, const float* curve, const GradingPass& pass, const char** skipReason);
 void ReleaseGrading(FogDevice* device);
 GradingStats GradingStatsOf(FogDevice* device);

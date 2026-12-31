@@ -17,6 +17,8 @@ constexpr uint32_t kFormatWithoutBandProbes = 4;
 constexpr uint32_t kBandKeys = 16;
 constexpr float kHalfMinutesPerDay = 2880.0f;
 constexpr uint32_t kMinimumOutlinePoints = 3;
+constexpr uint32_t kShadowedLayerFlag = 0x1;
+constexpr uint32_t kRelativeHeightsLayerFlag = 0x2;
 constexpr uint32_t kClientSelectedLayerFlag = 0x8;
 constexpr uint32_t kClientNoiseLayerFlag = 0x4;
 constexpr uint32_t kNoSunLayerFlag = 0x10;
@@ -110,6 +112,8 @@ void AddScaled(AuthoredLayer& acc, const AuthoredLayer& l, float w)
     acc.sunless += l.sunless * w;
     acc.sunlessByDay += l.sunlessByDay * w;
     acc.clearSky += l.clearSky * w;
+    acc.shadowed += l.shadowed * w;
+    acc.relativeHeights += l.relativeHeights * w;
 }
 
 float PresentLayersMean(const AuthoredLayer* layers, int count, float AuthoredLayer::*field)
@@ -419,8 +423,6 @@ float FogData::EnclosedArea(const ZoneLight& zone) const
 
 float FogData::ZoneWeight(const ZoneLight& zone, const float* position) const
 {
-    if (position[2] < zone.zMin || position[2] > zone.zMax)
-        return 0.0f;
     const ZonePoint* points = &m_zonePoints[zone.firstPoint];
     bool inside = false;
     float nearestEdgeSq = std::numeric_limits<float>::max();
@@ -433,7 +435,11 @@ float FogData::ZoneWeight(const ZoneLight& zone, const float* position) const
         nearestEdgeSq =
             std::min(nearestEdgeSq, SquaredDistanceToSegment(position[0], position[1], a.x, a.y, b.x, b.y));
     }
-    return inside ? std::min(std::sqrt(nearestEdgeSq) / kZoneLightEdgeFade, 1.0f) : 0.0f;
+    const float edgeDistance = std::sqrt(nearestEdgeSq);
+    const float depthInOutline = inside ? edgeDistance : -edgeDistance;
+    const float depthInHeights = std::min(position[2] - zone.zMin, zone.zMax - position[2]);
+    const float depth = std::min(depthInOutline, depthInHeights);
+    return std::clamp((depth + kZoneLightEdgeReach) / (2.0f * kZoneLightEdgeReach), 0.0f, 1.0f);
 }
 
 bool FogData::IsMapWide(const Light& light)
@@ -603,6 +609,8 @@ AuthoredLayer FogData::Unpack(const Layer& layer)
     out.sunless = layer.flags & kNoSunLayerFlag ? 1.0f : 0.0f;
     out.sunlessByDay = layer.flags & kNoSunByDayLayerFlag ? 1.0f : 0.0f;
     out.clearSky = layer.flags & kClearSkyLayerFlag ? 1.0f : 0.0f;
+    out.shadowed = layer.flags & kShadowedLayerFlag ? 1.0f : 0.0f;
+    out.relativeHeights = layer.flags & kRelativeHeightsLayerFlag ? 1.0f : 0.0f;
     out.flags = layer.flags;
     out.noise = UnpackNoise(layer);
     return out;
@@ -614,15 +622,14 @@ AuthoredNoise FogData::UnpackNoise(const Layer& layer)
     bool anyOctave = false;
     for (int octave = 0; octave < kAuthoredNoiseOctaves; ++octave)
     {
-        const float scale = layer.noiseColumn27[octave];
-        const float speed = layer.noiseColumn28[octave];
-        if (scale <= 0.0f)
+        const float tile = layer.noiseTilesInHundredYards[octave] * kNoiseScaleUnitYards;
+        if (tile <= 0.0f)
             continue;
         anyOctave = true;
         noise.octaveShare[octave] = 1.0f;
-        noise.tileYards[octave] = scale * kNoiseScaleUnitYards;
+        noise.tileYards[octave] = tile;
         for (int axis = 0; axis < 3; ++axis)
-            noise.velocity[octave][axis] = layer.noiseDirections[octave][axis] * speed;
+            noise.velocity[octave][axis] = layer.noiseDirections[octave][axis] * layer.noiseSpeeds[octave];
     }
     noise.presence = (layer.flags & kClientNoiseLayerFlag) && anyOctave ? 1.0f : 0.0f;
     UnpackRgb(layer.noiseFadeRgb, noise.fade);
@@ -630,12 +637,21 @@ AuthoredNoise FogData::UnpackNoise(const Layer& layer)
     return noise;
 }
 
-void FogData::KeepClearLayersWhereStormHasNoFogKeys(const ConditionFog& clearFog, ConditionFog& stormFog)
+void FogData::FillMissingLayers(const ConditionFog& source, ConditionFog& fog)
 {
-    if (stormFog.layerCount > 0)
+    if (fog.layerCount > 0)
         return;
-    stormFog.layerCount = clearFog.layerCount;
-    std::copy(std::begin(clearFog.layers), std::end(clearFog.layers), std::begin(stormFog.layers));
+    fog.layerCount = source.layerCount;
+    std::copy(std::begin(source.layers), std::end(source.layers), std::begin(fog.layers));
+}
+
+FogData::ConditionFog FogData::MapWideFog(int mapId, float halfMinuteOfDay,
+                                          const LightParamsSelection& selection) const
+{
+    for (const Light& light : m_lights)
+        if (light.mapId == mapId && IsMapWide(light))
+            return LightConditionFog(light, halfMinuteOfDay, selection);
+    return {};
 }
 
 FogData::ConditionFog FogData::LightConditionFog(const Light& light, float halfMinuteOfDay,
@@ -644,12 +660,14 @@ FogData::ConditionFog FogData::LightConditionFog(const Light& light, float halfM
     const int effectSlot = selection.screenEffectSlot;
     if (effectSlot >= 0 && effectSlot < kLightParamsSlots && light.paramsBySlot[effectSlot] != 0)
         return ParamsCondition(FindParams(light.paramsBySlot[effectSlot]), halfMinuteOfDay);
-    const ConditionFog clearFog = ParamsCondition(FindParams(light.paramsBySlot[kClearSlot]), halfMinuteOfDay);
+    const int clearSlot = selection.underWater ? kClearUnderWaterSlot : kClearSlot;
+    const int stormSlot = selection.underWater ? kStormUnderWaterSlot : kStormSlot;
+    const ConditionFog clearFog = ParamsCondition(FindParams(light.paramsBySlot[clearSlot]), halfMinuteOfDay);
     const float storm = std::clamp(selection.stormBlend, 0.0f, 1.0f);
-    if (storm <= 0.0f || light.paramsBySlot[kStormSlot] == 0)
+    if (storm <= 0.0f || light.paramsBySlot[stormSlot] == 0)
         return clearFog;
-    ConditionFog stormFog = ParamsCondition(FindParams(light.paramsBySlot[kStormSlot]), halfMinuteOfDay);
-    KeepClearLayersWhereStormHasNoFogKeys(clearFog, stormFog);
+    ConditionFog stormFog = ParamsCondition(FindParams(light.paramsBySlot[stormSlot]), halfMinuteOfDay);
+    FillMissingLayers(clearFog, stormFog);
     return BlendConditions(clearFog, stormFog, storm);
 }
 
@@ -732,11 +750,15 @@ bool FogData::Resolve(int mapId, const float* position, float dayFraction, const
     DirectLightBlend directLight;
     GlowBlend glow;
     GradingBlend grading = {};
+    const ConditionFog waterOfTheMap =
+        selection.underWater ? MapWideFog(mapId, halfMinuteOfDay, selection) : ConditionFog{};
     for (int i = 0; i < blend.count; ++i)
     {
         const Light& light = *blend.lights[i].light;
         const float weight = blend.lights[i].weight / out.coverage;
-        const ConditionFog condition = LightConditionFog(light, halfMinuteOfDay, selection);
+        ConditionFog condition = LightConditionFog(light, halfMinuteOfDay, selection);
+        if (selection.underWater)
+            FillMissingLayers(waterOfTheMap, condition);
         glow.Add(condition.glow, condition.glowPresence, weight);
         grading.Add(condition.grading, weight);
         out.lightIds[out.lightCount] = light.id;
@@ -819,4 +841,12 @@ uint32_t BlendSetSignature(const AuthoredFog& fog)
         if (CountsInLoggedBlend(fog.lightWeights[i]))
             signature = signature * 31u + fog.lightIds[i];
     return signature;
+}
+
+AuthoredLayer BlendedAuthoredLayer(const AuthoredLayer* layers, const float* weights, int count)
+{
+    LayerBlend blend;
+    for (int i = 0; i < count; ++i)
+        blend.Add(layers[i], weights[i]);
+    return blend.Result();
 }

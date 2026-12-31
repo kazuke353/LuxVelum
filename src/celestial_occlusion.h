@@ -2,6 +2,9 @@
 
 constexpr double kCelestialSightLineSeconds = 0.05;
 constexpr double kCelestialFadeSeconds = 0.2;
+constexpr double kOnScreenShadowFadeSeconds = 0.4;
+constexpr double kOffScreenShadowFadeSeconds = 3.0;
+constexpr double kScreenShadowMaxGapSeconds = 1.0;
 
 struct CelestialSightLine
 {
@@ -14,6 +17,21 @@ struct CelestialShadow
 {
     float hidden = 0.0f;
     float occluderDistance = 0.0f;
+};
+
+class ScreenShadowHistory
+{
+public:
+    bool Continues(double seconds, bool moon, int mapId) const;
+    float ObservationWeight(double seconds, bool moon, int mapId, bool lightOnScreen) const;
+    void Drawn(double seconds, bool moon, int mapId);
+    void Forget() { m_drawn = false; }
+
+private:
+    bool m_drawn = false;
+    bool m_moon = false;
+    int m_mapId = -1;
+    double m_drawnAt = 0.0;
 };
 
 class CelestialOcclusion

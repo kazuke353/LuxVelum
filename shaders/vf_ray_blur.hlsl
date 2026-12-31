@@ -38,13 +38,13 @@ BlurredRays main(float2 texel : VPOS)
     float2 uv = (texel + 0.5) * TargetTexelSize();
     float2 tapStep = (SunUv() - uv) * StepFractionTowardSun();
     float4 sum = 0;
-    float openWithoutTheCharacter = 0;
+    float4 openWithoutTheCharacter = 0;
     float tapWeight = 1;
     [unroll] for (int k = 0; k < kTaps; k++)
     {
         float4 tapUv = float4(uv + tapStep * k, 0, 0);
         sum += tex2Dlod(sSource, tapUv) * tapWeight;
-        openWithoutTheCharacter += tex2Dlod(sOpenWithoutTheCharacter, tapUv).a * tapWeight;
+        openWithoutTheCharacter += tex2Dlod(sOpenWithoutTheCharacter, tapUv) * tapWeight;
         tapWeight *= kDecayPerTap;
     }
     BlurredRays blurred;

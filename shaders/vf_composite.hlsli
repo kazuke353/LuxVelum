@@ -24,6 +24,15 @@ static const float4 kSunMarkerColour = float4(1, 0, 0, 1);
 static const float kDebugRadiance = 1;
 static const float kDebugTransmittance = 2;
 static const float kDebugLinearDepth = 3;
+static const float kDebugFullResolutionMarch = 4;
+static const float3 kOwnCharacterColour = float3(1, 0, 1);
+static const float3 kOpenSkyColour = float3(0.25, 0.45, 0.9);
+static const float3 kOccluderColour = float3(0.12, 0.12, 0.12);
+static const float3 kCharacterBoxColour = float3(0, 1, 0);
+static const float kCharacterBoxLineWidth = 2;
+static const float kCentreCoverage = 0.5;
+static const float kNeighbourCoverage = 0.125;
+static const float kCharacterEdgeReach = 1;
 static const float4 kFullResolutionMarchColour = float4(1, 0, 1, 1);
 static bool gMarchedAtFullResolution = false;
 static const float kSameSurfaceAbsoluteDepth = 0.5;
@@ -333,13 +342,49 @@ float4 DepthAwareUpsample(float2 pixel, float depth, float viewZ)
     return FogWithoutMatchingTap(pixel, depth, viewZ);
 }
 
+bool OnTheCharacterAt(float2 pixel)
+{
+    float2 clamped = clamp(pixel, ViewportOrigin() + 0.5, ViewportOrigin() + ViewportSize() - 0.5);
+    return OnTheOwnCharacter(clamped, SampleDepth(sDepth, clamped), cCharacterBox, cCharacterFocus, cCharacterHeights);
+}
+
+float CharacterCoverage(float2 pixel, float depth)
+{
+    bool centre = OnTheOwnCharacter(pixel, depth, cCharacterBox, cCharacterFocus, cCharacterHeights);
+    if (any(pixel < cCharacterBox.xy - kCharacterEdgeReach) || any(pixel > cCharacterBox.zw + kCharacterEdgeReach))
+        return centre ? 1 : 0;
+    float coverage = centre ? kCentreCoverage : 0;
+    coverage += OnTheCharacterAt(pixel + float2(-1, 0)) ? kNeighbourCoverage : 0;
+    coverage += OnTheCharacterAt(pixel + float2(1, 0)) ? kNeighbourCoverage : 0;
+    coverage += OnTheCharacterAt(pixel + float2(0, -1)) ? kNeighbourCoverage : 0;
+    coverage += OnTheCharacterAt(pixel + float2(0, 1)) ? kNeighbourCoverage : 0;
+    return coverage;
+}
+
+float3 GodRaysAt(float2 viewportUv)
+{
+    return tex2Dlod(sGodRays, float4(viewportUv, 0, 0)).rgb * cGodRayColour.rgb * GodRayStrength();
+}
+
 float3 DisplaySpaceGodRays(float2 viewportUv, float2 pixel, float depth)
 {
     float3 godRays = 0;
     [branch] if (GodRayStrength() > 0)
     {
         [branch] if (!OnTheOwnCharacter(pixel, depth, cCharacterBox, cCharacterFocus, cCharacterHeights))
-            godRays = tex2Dlod(sGodRays, float4(viewportUv, 0, 0)).rgb * cGodRayColour.rgb * GodRayStrength();
+            godRays = GodRaysAt(viewportUv);
+    }
+    return godRays;
+}
+
+float3 GodRaysFadedOverTheCharacterEdge(float2 viewportUv, float2 pixel, float depth)
+{
+    float3 godRays = 0;
+    [branch] if (GodRayStrength() > 0)
+    {
+        float uncovered = 1 - CharacterCoverage(pixel, depth);
+        [branch] if (uncovered > 0)
+            godRays = GodRaysAt(viewportUv) * uncovered;
     }
     return godRays;
 }
@@ -386,6 +431,22 @@ float4 PremultipliedForFixedFunctionBlend(float2 pixel, float4 fog, float3 godRa
     return float4(DitheredForDisplay(unpremultiplied * fog.a + godRays, pixel), fog.a);
 }
 
+bool OnTheCharacterBoxEdge(float2 pixel)
+{
+    float2 fromEdges = min(abs(pixel - cCharacterBox.xy), abs(pixel - cCharacterBox.zw));
+    return all(pixel >= cCharacterBox.xy) && all(pixel <= cCharacterBox.zw) &&
+           min(fromEdges.x, fromEdges.y) < kCharacterBoxLineWidth;
+}
+
+float3 GodRayOccluderView(float2 pixel, float depth, float3 godRays)
+{
+    if (OnTheCharacterBoxEdge(pixel))
+        return kCharacterBoxColour;
+    if (OnTheOwnCharacter(pixel, depth, cCharacterBox, cCharacterFocus, cCharacterHeights))
+        return kOwnCharacterColour;
+    return (IsSky(depth) ? kOpenSkyColour : kOccluderColour) + godRays;
+}
+
 float4 CompositeAtDepth(float2 pixel, float depth)
 {
     float viewZ = LinearDepth(depth);
@@ -404,7 +465,9 @@ float4 CompositeAtDepth(float2 pixel, float depth)
             return float4(1 - fog.aaa, 1);
         if (DebugViewAtMost(kDebugLinearDepth))
             return float4(saturate(viewZ / MaxFogDistance()).xxx, 1);
-        return gMarchedAtFullResolution ? kFullResolutionMarchColour : float4(1 - fog.aaa, 1);
+        if (DebugViewAtMost(kDebugFullResolutionMarch))
+            return gMarchedAtFullResolution ? kFullResolutionMarchColour : float4(1 - fog.aaa, 1);
+        return float4(GodRayOccluderView(pixel, depth, godRays), 1);
     }
     [branch] if (SunMarkerEnabled() && distance(pixel, SunPixel()) < kSunMarkerRadius)
         return kSunMarkerColour;

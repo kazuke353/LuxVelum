@@ -36,6 +36,13 @@ struct StockFogFit
     ObjectFogScene scene;
 };
 
+struct ObjectBounds
+{
+    float origin[3] = {};
+    float centre[3] = {};
+    float radius = 0.0f;
+};
+
 struct ObjectFog
 {
     bool fogs = false;
@@ -75,5 +82,5 @@ bool UsesLightingFogColour(uint32_t colour);
 void ApplyStockFogFit(const StockFogFit& fit, M2BatchFogArgs& args);
 bool UnfoggedBatchFogColour(uint16_t blendMode, uint32_t& colour);
 bool PlacementMatchesCamera(const float* world, float cameraDistanceSquared, const float* camPos);
-bool FitObjectFog(const StockFogFit& fit, const float* world, ObjectFog& out);
+bool FitObjectFog(const StockFogFit& fit, const ObjectBounds& bounds, ObjectFog& out);
 void ApplyObjectFog(const ObjectFog& fog, M2BatchFogArgs& args);

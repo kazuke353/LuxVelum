@@ -6,6 +6,7 @@ EXPORTS
     vf_test_set_config
     vf_test_get_config
     vf_test_render
+    vf_test_take_ray_source_before_the_character
     vf_test_adaptive_lighting_history
     vf_test_drawn_fog_shaders
     vf_test_force_depth_write
@@ -21,8 +22,11 @@ EXPORTS
     vf_test_load_water_data
     vf_test_water_begin
     vf_test_water_tag
+    vf_test_water_underwater
     vf_test_water_untag
     vf_test_water_end
+    vf_test_water_start_frame
+    vf_test_water_keep_ground_depth
     vf_test_set_water_seconds
     vf_test_disable_wave_simulation
     vf_test_force_packed_water_depth
@@ -78,6 +82,8 @@ EXPORTS
     vf_test_refuse_water_contacts
     vf_test_inject_water_ripple_fault
     vf_test_use_forever_look_frame
+    vf_test_use_glue_screens
+    vf_test_forever_look_at_present
     vf_test_forever_look_world_done
     vf_test_delivered_glow
     vf_test_grading_stats

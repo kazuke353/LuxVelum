@@ -8,6 +8,28 @@ namespace
 constexpr float kSettledShare = 1.0e-3f;
 }
 
+bool ScreenShadowHistory::Continues(double seconds, bool moon, int mapId) const
+{
+    const double elapsed = seconds - m_drawnAt;
+    return m_drawn && moon == m_moon && mapId == m_mapId && elapsed >= 0.0 && elapsed < kScreenShadowMaxGapSeconds;
+}
+
+float ScreenShadowHistory::ObservationWeight(double seconds, bool moon, int mapId, bool lightOnScreen) const
+{
+    if (!Continues(seconds, moon, mapId))
+        return 1.0f;
+    const double fade = lightOnScreen ? kOnScreenShadowFadeSeconds : kOffScreenShadowFadeSeconds;
+    return static_cast<float>(1.0 - std::exp(-(seconds - m_drawnAt) / fade));
+}
+
+void ScreenShadowHistory::Drawn(double seconds, bool moon, int mapId)
+{
+    m_drawn = true;
+    m_moon = moon;
+    m_mapId = mapId;
+    m_drawnAt = seconds;
+}
+
 bool CelestialOcclusion::SameLight(bool moon, int mapId) const
 {
     return m_observed && moon == m_moon && mapId == m_mapId;

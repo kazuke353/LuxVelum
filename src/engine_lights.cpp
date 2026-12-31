@@ -508,9 +508,10 @@ namespace engine
 void UploadedPointLightColor(const float captured[3], const PointLightUpload& upload, float uploaded[3])
 {
     const float peak = PeakColor(captured);
+    const float bounded = peak > kMaxLocalPointLightPeak ? kMaxLocalPointLightPeak / peak : 1.0f;
     for (int channel = 0; channel < 3; ++channel)
         uploaded[channel] = (upload.linear ? LinearChannel(captured[channel], peak)
-                                           : std::max(captured[channel], 0.0f)) * upload.intensity;
+                                           : std::max(captured[channel], 0.0f)) * bounded * upload.intensity;
 }
 
 float PointLightCutoff(const float color[3], const float attenuation[3], float reach)

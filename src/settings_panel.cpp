@@ -33,14 +33,14 @@ const ImVec4 kErrorColour = {1.0f, 0.4f, 0.4f, 1.0f};
 
 const char* const kQualityNames[] = {"Low: quarter resolution, 16 steps", "Medium: half resolution, 24 steps",
                                      "High: half resolution, 32 steps"};
-const char* const kDebugViewNames[] = {"Off", "Fog radiance", "Transmittance", "Linear depth",
-                                       "Full-resolution march"};
+const char* const kDebugViewNames[] = {"Off",          "Fog radiance",          "Transmittance",
+                                       "Linear depth", "Full-resolution march", "God-ray occluders"};
 const char* const kLogLevelNames[] = {"Errors", "Info", "Debug"};
 const char* const kWaterQualityNames[] = {"Low: 128 waves, sky reflections only",
                                           "Medium: 256 waves, scene reflections",
                                           "High: 256 waves, finer scene reflections"};
 const char* const kWaterDebugViewNames[] = {"Off",        "Normals",      "Foam",   "Transmittance",
-                                           "Reflection", "Liquid class", "Ripples"};
+                                           "Reflection", "Liquid class", "Ripples", "River flow"};
 
 template <int N>
 bool Choice(const char* label, int& value, int first, const char* const (&names)[N], const char* help)
@@ -352,7 +352,7 @@ bool DrawLight(Config& c)
                       "How every point light scatters in the fog: 0 evenly in all directions; toward 0.9 mostly in "
                       "the fog between you and the light; below 0 the fog behind the light, steeply brighter toward "
                       "-0.9. The modern client uses one such value for all its lights; 0.3 is a calibration");
-    changed |= Slider("God rays", c.godRays, 0.0f, 4.0f, "%.2f",
+    changed |= Slider("God rays", c.godRays, 0.0f, 8.0f, "%.2f",
                       "Shafts of light through gaps in trees, buildings and terrain in front of the sun, 0 = off. An "
                       "open sky, its clouds included, gets none; the glow around the sun is Sun scatter's");
     changed |= Toggle("Glow compensation", c.glowCompensation,
@@ -362,22 +362,94 @@ bool DrawLight(Config& c)
     return changed;
 }
 
-bool DrawGlowAndGrading(Config& c)
+bool DrawColourGrading(Config& c)
 {
-    const Section section("Glow and colour grading");
+    const Section section("Colour grading");
     if (!section)
         return false;
-    bool changed = Toggle("Forever glow", c.foreverGlow,
-                          "Use the modern client's glow amount where Classic lights cover the camera: 0 on most "
-                          "continent lights, so the full-screen glow mostly disappears there. It replaces the client's "
-                          "own amount, Ascension's ambientGlow included, and fades back to it at the edge of Classic "
-                          "coverage. Off: the client's glow");
-    changed |= Slider("Colour grading", c.colorGrading, 0.0f, 1.0f, "%.2f",
-                      "Strength of the modern client's colour curve for the lights around the camera: brighter "
-                      "midtones, and the brightest highlights clipped to white. It grades the 3D view after the glow, "
-                      "names drawn in the world included; the interface, the ghost view and the view under water are "
-                      "not graded. 0 = off");
+    return Slider("Colour grading", c.colorGrading, 0.0f, 1.0f, "%.2f",
+                  "Strength of the modern client's colour curve for the lights around the camera: brighter midtones, "
+                  "and the brightest highlights clipped to white. It grades the 3D view after the glow, names drawn "
+                  "in the world included; the interface, the ghost view and the view under water are not graded. "
+                  "0 = off");
+}
+
+bool WorldImageNeutral(const Config& c)
+{
+    return c.worldBrightness == kNeutralWorldBrightness && c.worldContrast == kNeutralWorldContrast &&
+           c.worldGamma == kNeutralWorldGamma;
+}
+
+bool ScreenImageNeutral(const Config& c)
+{
+    return c.screenBrightness == kNeutralWorldBrightness && c.screenContrast == kNeutralWorldContrast &&
+           c.screenGamma == kNeutralWorldGamma;
+}
+
+bool DrawScreenImageSliders(Config& c)
+{
+    bool changed = Slider("Screen brightness", c.screenBrightness, 0.0f, 1.0f, "%.2f",
+                          "Brightness of the login, character and loading screens, interface included. "
+                          "0.5 = unchanged",
+                          ImGuiSliderFlags_AlwaysClamp);
+    changed |= Slider("Screen contrast", c.screenContrast, 0.0f, 1.0f, "%.2f",
+                      "Contrast of the login, character and loading screens around mid grey. 0.5 = unchanged",
+                      ImGuiSliderFlags_AlwaysClamp);
+    changed |= Slider("Screen gamma", c.screenGamma, kMinWorldGamma, kMaxWorldGamma, "%.2f",
+                      "Gamma of the login, character and loading screens; above 1 lifts the dark shades. "
+                      "1 = unchanged",
+                      ImGuiSliderFlags_AlwaysClamp);
+    ImGui::BeginDisabled(ScreenImageNeutral(c));
+    if (ImGui::Button("Reset the screens"))
+    {
+        c.screenBrightness = kNeutralWorldBrightness;
+        c.screenContrast = kNeutralWorldContrast;
+        c.screenGamma = kNeutralWorldGamma;
+        changed = true;
+    }
+    ImGui::EndDisabled();
     return changed;
+}
+
+bool DrawScreenImage(Config& c)
+{
+    ImGui::SeparatorText("Login, character and loading screens");
+    bool changed = Toggle("Same as the world", c.screenImageFollowsWorld,
+                          "On: these screens take the brightness, contrast and gamma above. Off: they take their "
+                          "own values below, for a dark, contrasty world with lighter menus");
+    if (!c.screenImageFollowsWorld)
+        changed |= DrawScreenImageSliders(c);
+    return changed;
+}
+
+bool DrawWorldImage(Config& c)
+{
+    const Section section("World image");
+    if (!section)
+        return false;
+    bool changed = Slider("Brightness", c.worldBrightness, 0.0f, 1.0f, "%.2f",
+                          "Adds light to every shade of the 3D view above 0.5 and takes it away below. In the game "
+                          "the interface is left as it is; on the login, character and loading screens the whole "
+                          "screen changes, unless they have their own values below. 0.5 = unchanged",
+                          ImGuiSliderFlags_AlwaysClamp);
+    changed |= Slider("Contrast", c.worldContrast, 0.0f, 1.0f, "%.2f",
+                      "Spreads the shades of the 3D view apart around mid grey above 0.5 (up to twice) and draws them "
+                      "together below (down to half). 0.5 = unchanged",
+                      ImGuiSliderFlags_AlwaysClamp);
+    changed |= Slider("Gamma", c.worldGamma, kMinWorldGamma, kMaxWorldGamma, "%.2f",
+                      "Above 1 lifts the dark and middle shades of the 3D view, below 1 deepens them; unlike the "
+                      "client's Gamma it also works in windowed mode. 1 = unchanged",
+                      ImGuiSliderFlags_AlwaysClamp);
+    ImGui::BeginDisabled(WorldImageNeutral(c));
+    if (ImGui::Button("Reset the world image"))
+    {
+        c.worldBrightness = kNeutralWorldBrightness;
+        c.worldContrast = kNeutralWorldContrast;
+        c.worldGamma = kNeutralWorldGamma;
+        changed = true;
+    }
+    ImGui::EndDisabled();
+    return changed | DrawScreenImage(c);
 }
 
 bool DrawViewDistance(Config& c)
@@ -401,7 +473,9 @@ bool DrawWorld(Config& c)
     const Section section("World");
     if (!section)
         return false;
-    bool changed = Toggle("Fog under water", c.underwater, "Keep the effect while the camera is under water");
+    bool changed = Toggle("Fog under water", c.underwater,
+                          "Keep the fog of the air while the camera is under water; only while Water under water is "
+                          "off");
     changed |= Toggle("Fog effects at their own distance", c.transparentFog,
                       "On by default. Particles, spell effects and other see-through models are fogged by their own "
                       "distance, as the stock client does, with a linear fog fitted to the volumetric fog within "
@@ -421,6 +495,13 @@ bool DrawWorld(Config& c)
     changed |= Slider("Interior far fog", c.interiorFarFog, 0.0f, 1.0f, "%.2f",
                       "Native distance-fog density retained indoors; outdoor distance fog is unchanged");
     changed |= DrawViewDistance(c);
+    changed |= Toggle("Grass wind", c.grassWind,
+                      "The grass sways in a light wind. The game builds its grass shaders once, so turning this on "
+                      "or off while playing changes the sway, not the shaders");
+    changed |= Slider("Grass wind strength", c.grassWindStrength, 0.0f, 5.0f, "%.2f",
+                      "How far the blades sway; 1 = the WarcraftXL grass wind's default");
+    changed |= Toggle("Grass parts around you", c.grassParting,
+                      "The grass leans away from your character as you walk through it");
     return changed;
 }
 
@@ -457,7 +538,10 @@ bool DrawWater(Config& c)
     changed |= Slider("Waves", c.waterWaves, 0.0f, 2.0f, "%.2f", "Wave height, 0 = flat water");
     changed |= Slider("Wind", c.waterWind, 0.5f, 10.0f, "%.2f",
                       "Wind that drives the waves; stronger wind makes longer, rougher waves");
-    changed |= Slider("Foam", c.waterFoam, 0.0f, 2.0f, "%.2f", "Foam on wave crests and along shores, 0 = none");
+    changed |= Slider("Sea foam", c.waterFoam, 0.0f, 2.0f, "%.2f",
+                      "Foam on the sea's wave crests and along its shores, 0 = none");
+    changed |= Slider("River foam", c.waterRiverFoam, 0.0f, 4.0f, "%.2f",
+                      "Foam along the banks and in the rapids of rivers, and in lakes, 0 = none");
     changed |= Slider("Reflections", c.waterReflections, 0.0f, 2.0f, "%.2f",
                       "Reflections of the sky and the scene, 0 = none");
     changed |= Slider("Reflection waviness", c.waterReflectionWaviness, 0.0f, 1.0f, "%.2f",
@@ -468,11 +552,31 @@ bool DrawWater(Config& c)
     changed |= Slider("Moon highlight", c.waterMoonGlint, 0.0f, 10.0f, "%.2f",
                       "The moon's highlight on the water at night, on top of Sun highlight: the night's light is "
                       "dim, while the moon's disc is bright. 1 = as dim as the night's light");
+    changed |= Slider("Highlight width", c.waterGlintWidth, 0.0f, 10.0f, "%.2f",
+                      "How wide the sun's or moon's highlight spreads sideways on the water, for discs that look "
+                      "larger in the sky; it leaves the streak's length alone. 1 = as before");
     changed |= Slider("Clarity", c.waterClarity, 0.25f, 4.0f, "%.2f",
                       "How far you see into the water; larger is clearer", ImGuiSliderFlags_Logarithmic);
+    changed |= Toggle("Water under water", c.underwaterMedium,
+                      "While the camera is under water, the water is drawn with the colour and density the modern "
+                      "client gives it in each zone and at each time of day, in place of the client's fog under "
+                      "water and of Fog under water, and rain and snow stay above the surface");
+    changed |= Slider("Density under water", c.underwaterDensity, 0.0f, 4.0f, "%.2f",
+                      "How thick the water around you is: lower lets you see farther. 1 = as in the modern client");
+    changed |= Slider("Brightness under water", c.underwaterBrightness, 0.0f, 4.0f, "%.2f",
+                      "How bright the water around you is. 1 = as in the modern client");
+    changed |= Slider("Sun under water", c.underwaterSun, 0.0f, 4.0f, "%.2f",
+                      "How strongly the sun or moon lights the water around you, on top of Brightness under water. "
+                      "1 = as in the modern client, 0 = no glow");
+    changed |= Toggle("Client's blur under water", c.underwaterBlur,
+                      "Keep the blur the old client lays over the screen while the camera is under water; the modern "
+                      "client has none");
     changed |= Slider("Zone colours", c.waterZoneColors, 0.0f, 1.0f, "%.2f",
                       "How much the zone's own water colours from the client's lights tint the water, 0 = the modern "
                       "colours only");
+    changed |= Slider("River flow", c.waterFlow, 0.0f, 2.0f, "%.2f",
+                      "How fast the rivers of Kalimdor and the Eastern Kingdoms flow, with rougher waves and foam where "
+                      "the water runs fast. 1 = as in the modern client, 0 = still rivers");
     changed |= Slider("Ripples", c.waterRipples, 0.0f, 2.0f, "%.2f",
                       "Wakes of players, creatures, pets and mounts in the water: a thin V behind a unit that runs or "
                       "swims, one ring as it starts or stops, a calm surface while it stands. 0.5 = default, 0 = none");
@@ -541,7 +645,8 @@ bool SettingsPanel::DrawSettings(Config& edited, const FogFrameStatus& fogStatus
     changed |= DrawRegions(edited);
     changed |= DrawLight(edited);
     DrawZoneHalo();
-    changed |= DrawGlowAndGrading(edited);
+    changed |= DrawColourGrading(edited);
+    changed |= DrawWorldImage(edited);
     changed |= DrawWorld(edited);
     changed |= DrawAntialiasing(edited);
     changed |= DrawWater(edited);

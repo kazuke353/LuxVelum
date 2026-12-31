@@ -35,6 +35,7 @@ static const float kNoReflectionHit = 2;
 static const float kAwayFromCameraFadeEnd = 0.1;
 static const float kEdgeFadeWidth = 0.15;
 static const float kOccluderBeyondWaterFraction = 0.9;
+static const float kThinOccluderTexels = 3;
 
 struct ReflectionRay
 {
@@ -85,9 +86,30 @@ float ScreenEdgeFade(float2 uv)
     return smoothstep(0, kEdgeFadeWidth, min(edgeDistance.x, edgeDistance.y));
 }
 
-bool RayBehindScene(ReflectionRay ray, float s)
+float NearestReflectedViewZ(WaterPixel w)
 {
-    return RayViewZ(ray, s) > CopiedViewDepth(sSceneDepth, RayUv(ray, s));
+    return kOccluderBeyondWaterFraction * w.waterZ;
+}
+
+bool ThinOccluderAt(float2 uv, float hitZ)
+{
+    float behind = hitZ + max(kReflectionThicknessYards, hitZ * kReflectionRelativeThickness);
+    float2 step = kThinOccluderTexels / ViewportSize();
+    float left = CopiedViewDepth(sSceneDepth, uv - float2(step.x, 0));
+    float right = CopiedViewDepth(sSceneDepth, uv + float2(step.x, 0));
+    float up = CopiedViewDepth(sSceneDepth, uv - float2(0, step.y));
+    float down = CopiedViewDepth(sSceneDepth, uv + float2(0, step.y));
+    return min(left, right) > behind || min(up, down) > behind;
+}
+
+bool RayBehindReflectableScene(ReflectionRay ray, float s, float nearestReflectedZ)
+{
+    float2 uv = RayUv(ray, s);
+    float sceneZ = CopiedViewDepth(sSceneDepth, uv);
+    bool behind = RayViewZ(ray, s) > sceneZ && sceneZ > nearestReflectedZ;
+    [branch] if (behind)
+        behind = !ThinOccluderAt(uv, sceneZ);
+    return behind;
 }
 
 float4 ScreenReflectionAt(ReflectionRay ray, float s, float weight, out float2 hitUv)
@@ -107,20 +129,27 @@ float4 TraceScreenReflection(WaterPixel w, float2 pixel, float3 R, out float2 hi
     ray.vanishingPixel = ViewDirectionToPixel(viewDirection);
     ray.startInverseZ = 1 / w.waterZ;
     float extent = OnScreenExtent(ray);
+    float nearestReflectedZ = NearestReflectedViewZ(w);
     float previous = 0;
     float front = 0;
     float behind = kNoReflectionHit;
     float hidden = kNoReflectionHit;
+    float lastReflectable = kNoReflectionHit;
     [loop] for (int step = 1; step <= kReflectionSteps; ++step)
     {
         [branch] if (behind == kNoReflectionHit)
         {
             float s = extent * step / kReflectionSteps;
-            float sceneZ = CopiedViewDepth(sSceneDepth, RayUv(ray, s));
+            float2 uv = RayUv(ray, s);
+            float sceneZ = CopiedViewDepth(sSceneDepth, uv);
             float thickness = max(kReflectionThicknessYards, sceneZ * kReflectionRelativeThickness);
-            bool beyond = RayViewZ(ray, s) > sceneZ && sceneZ > kOccluderBeyondWaterFraction * w.waterZ;
+            bool reflectable = sceneZ > nearestReflectedZ;
+            bool beyond = RayViewZ(ray, s) > sceneZ && reflectable;
+            [branch] if (beyond)
+                beyond = !ThinOccluderAt(uv, sceneZ);
             bool crossed = beyond && RayViewZ(ray, previous) < sceneZ + thickness;
             hidden = beyond && hidden == kNoReflectionHit ? s : hidden;
+            lastReflectable = reflectable ? s : lastReflectable;
             front = crossed ? previous : front;
             behind = crossed ? s : behind;
             previous = s;
@@ -128,11 +157,15 @@ float4 TraceScreenReflection(WaterPixel w, float2 pixel, float3 R, out float2 hi
     }
     float weight = smoothstep(kMinReflectionViewZ, kAwayFromCameraFadeEnd, viewDirection.z);
     [branch] if (behind == kNoReflectionHit)
-        return ScreenReflectionAt(ray, hidden == kNoReflectionHit ? extent : hidden, weight, hitUv);
+    {
+        [branch] if (hidden == kNoReflectionHit && lastReflectable == kNoReflectionHit)
+            return 0;
+        return ScreenReflectionAt(ray, hidden == kNoReflectionHit ? lastReflectable : hidden, weight, hitUv);
+    }
     [loop] for (int refinement = 0; refinement < kReflectionRefinements; ++refinement)
     {
         float middle = 0.5 * (front + behind);
-        bool middleBehind = RayBehindScene(ray, middle);
+        bool middleBehind = RayBehindReflectableScene(ray, middle, nearestReflectedZ);
         front = middleBehind ? front : middle;
         behind = middleBehind ? middle : behind;
     }
@@ -277,6 +310,13 @@ float3 FoggedSkyReflection(WaterPixel w, float3 R, float3 sky)
         return sky;
     float4 fog = ReflectedPathFog(SkyReflectionPath(w, R));
     return sky * fog.a + fog.rgb;
+}
+
+float GlintFogTransmittance(WaterPixel w, float3 L)
+{
+    [branch] if (!ReflectionFogActive())
+        return 1;
+    return ReflectedPathFog(SkyReflectionPath(w, L)).a;
 }
 
 float3 FoggedScreenReflection(WaterPixel w, float3 R, float3 colour, float2 hitUv)

@@ -85,12 +85,10 @@ void PrimeDrawnCompensation(Harness& h, const View& v)
 float EarlyCompositeGlow(Harness& h, const GlowHandOff& handOff, float& atWorldDone)
 {
     const View v;
-    Config cfg = transparent_fog_checks::HookConfig(true);
-    cfg.foreverGlow = handOff.foreverGlow ? 1 : 0;
+    const Config cfg = transparent_fog_checks::HookConfig(true);
     vf_test_set_config(&cfg);
     FakeGlowGraph graph(handOff.clientByte);
-    const ForeverLookFrame look = forever_look_checks::GlowFrame(graph, forever_look_checks::kFullCoverage,
-                                                                 forever_look_checks::kForeverContinentGlow);
+    const ForeverLookFrame look = forever_look_checks::GlowFrame(graph, forever_look_checks::kFullCoverage);
     vf_test_use_forever_look_frame(&look);
     FrameInputs inputs = v.in;
     inputs.clientGlowAmount = handOff.glowEffectRuns ? forever_look_checks::kClampedDayNightGlow : 0.0f;
@@ -119,9 +117,9 @@ void CheckEarlyCompositeCompensatesTheDeliveredGlow(Harness& h)
                       atWorldDone == early;
     }
     Check(compensated,
-          "with TransparentFog=1 the Forever glow is fed before the early composite at the liquid end, so the fog "
-          "drawn there is compensated for the glow byte the composite receives (0 under ForeverGlow, 24/255 for a "
-          "wrapped 1.1, 0 with the ffx CVar off), never for the clamped DayNight glow 1.0");
+          "with TransparentFog=1 the glow byte is read before the early composite at the liquid end, so the fog "
+          "drawn there is compensated for the glow byte the composite receives (24/255 for a wrapped 1.1, 0 with "
+          "the ffx CVar off), never for the clamped DayNight glow 1.0");
 }
 
 struct FogPath

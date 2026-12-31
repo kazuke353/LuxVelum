@@ -1,6 +1,7 @@
 #pragma once
 
 #include "fog_data.h"
+#include "world_image.h"
 
 #include <d3d9.h>
 
@@ -10,6 +11,12 @@ struct GradingStats
     unsigned curveUploads = 0;
     bool holdsSceneCopy = false;
     bool holdsCurve = false;
+};
+
+struct GradingPass
+{
+    float curveStrength = 0.0f;
+    WorldImageAdjustment image;
 };
 
 void FailGradingSceneCopies(int count);
@@ -23,7 +30,7 @@ public:
     void ReleaseDefaultPool();
     void ReleaseAll();
 
-    bool Grade(IDirect3DDevice9* dev, const D3DVIEWPORT9& world, const float* curve, float strength);
+    bool Grade(IDirect3DDevice9* dev, const D3DVIEWPORT9& world, const float* curve, const GradingPass& pass);
 
     const char* LastSkipReason() const { return m_skip; }
     GradingStats Stats() const;
@@ -44,16 +51,16 @@ private:
     bool Skip(const char* reason);
     bool EnsureShaders(IDirect3DDevice9* dev);
     bool EnsureStateBlock(IDirect3DDevice9* dev);
-    bool EnsureCurve(IDirect3DDevice9* dev, const float* curve);
+    bool EnsureCurve(IDirect3DDevice9* dev, const float* curve, bool curveUsed);
     bool UploadCurve(const float* curve);
     bool EnsureSceneCopy(IDirect3DDevice9* dev, D3DFORMAT format, UINT width, UINT height);
     bool CopyWorld(IDirect3DDevice9* dev, IDirect3DSurface9* target, const D3DSURFACE_DESC& desc,
                    const D3DVIEWPORT9& world);
-    bool GradeTarget(IDirect3DDevice9* dev, BoundTargets& bound, const D3DVIEWPORT9& world, float strength);
+    bool GradeTarget(IDirect3DDevice9* dev, BoundTargets& bound, const D3DVIEWPORT9& world, const GradingPass& pass);
     void CaptureBoundState(IDirect3DDevice9* dev, BoundTargets& bound);
     void RestoreBoundTargets(IDirect3DDevice9* dev, BoundTargets& bound);
-    void DrawGraded(IDirect3DDevice9* dev, BoundTargets& bound, const D3DVIEWPORT9& world, float strength);
-    void SetGradingState(IDirect3DDevice9* dev, const D3DVIEWPORT9& world, float strength);
+    void DrawGraded(IDirect3DDevice9* dev, BoundTargets& bound, const D3DVIEWPORT9& world, const GradingPass& pass);
+    void SetGradingState(IDirect3DDevice9* dev, const D3DVIEWPORT9& world, const GradingPass& pass);
 
     IDirect3DVertexShader9* m_vs = nullptr;
     IDirect3DPixelShader9* m_ps = nullptr;

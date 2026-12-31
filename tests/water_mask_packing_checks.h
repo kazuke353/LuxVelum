@@ -22,25 +22,70 @@ WaterMaskLevels PatternMask(uint32_t size, uint32_t seed)
 void CheckWaveFoamPacking()
 {
     const std::vector<WaterMaskLevels> masks = {PatternMask(8, 1), PatternMask(8, 2), PatternMask(8, 3),
-                                                PatternMask(16, 4)};
-    const WaterPackedMask all = PackWaveFoamMasks(masks, {0, 1, 2});
+                                                PatternMask(16, 4), PatternMask(8, 5)};
+    const WaterPackedMask all = PackFoamMasks(masks, {0, 1, 2, 4});
     bool exact = all.size == 8 && all.levels.size() == masks[0].levels.size();
     for (size_t level = 0; exact && level < all.levels.size(); ++level)
         for (size_t i = 0; exact && i < all.levels[level].size(); ++i)
-            exact = all.levels[level][i] == (kPackedMaskOpaque | masks[0].levels[level][i] << 16 |
-                                             masks[1].levels[level][i] << 8 | masks[2].levels[level][i]);
-    Check(exact && all.present[0] && all.present[1] && all.present[2],
-          "the packed wave-foam texture holds the high, mid and low foam masks unchanged in red, green and blue at "
-          "every mip level");
-    const WaterPackedMask gap = PackWaveFoamMasks(masks, {0, kWaterNoIndex, 2});
-    const WaterPackedMask mismatched = PackWaveFoamMasks(masks, {0, 3, 2});
+            exact = all.levels[level][i] == (static_cast<uint32_t>(masks[4].levels[level][i]) << 24 |
+                                             masks[0].levels[level][i] << 16 | masks[1].levels[level][i] << 8 |
+                                             masks[2].levels[level][i]);
+    Check(exact && all.present[0] && all.present[1] && all.present[2] && all.present[kPackedRapidsMask],
+          "the packed foam texture holds the high, mid and low wave-foam masks and the rapids mask unchanged in red, "
+          "green, blue and alpha at every mip level");
+    const WaterPackedMask gap = PackFoamMasks(masks, {0, kWaterNoIndex, 2, kWaterNoIndex});
     bool emptyGreen = !gap.levels.empty();
     for (uint32_t texel : gap.levels.empty() ? std::vector<uint32_t>() : gap.levels[0])
         emptyGreen = emptyGreen && ((texel >> 8) & 0xFF) == 0;
-    Check(emptyGreen && !gap.present[1] && gap.present[2] && !mismatched.present[1] && mismatched.present[2] &&
-              PackWaveFoamMasks(masks, {kWaterNoIndex, kWaterNoIndex, kWaterNoIndex}).size == 0,
-          "a missing wave-foam mask, or one whose size differs from the first, leaves its channel empty and marks it "
-          "absent");
+    Check(emptyGreen && !gap.present[1] && gap.present[2] &&
+              PackFoamMasks(masks, {kWaterNoIndex, kWaterNoIndex, kWaterNoIndex, kWaterNoIndex}).size == 0,
+          "a missing wave-foam mask leaves its channel empty and marks it absent");
+}
+
+double MeanOfChannel(const std::vector<uint32_t>& texels, int shift)
+{
+    double sum = 0.0;
+    for (uint32_t texel : texels)
+        sum += texel >> shift & 0xFF;
+    return texels.empty() ? 0.0 : sum / static_cast<double>(texels.size());
+}
+
+void CheckSmallerMasksGrow()
+{
+    const std::vector<WaterMaskLevels> masks = {PatternMask(8, 1), PatternMask(32, 2)};
+    const WaterPackedMask packed = PackFoamMasks(masks, {0, 0, 0, 1});
+    const bool complete = packed.size == 32 && packed.levels.size() == masks[1].levels.size() && packed.present[0] &&
+                          packed.present[kPackedRapidsMask];
+    bool exact = complete;
+    for (size_t level = 0; exact && level < masks[0].levels.size(); ++level)
+        for (size_t i = 0; exact && i < masks[0].levels[level].size(); ++i)
+            exact = (packed.levels[level + 2][i] >> 16 & 0xFF) == masks[0].levels[level][i];
+    double sum = 0.0;
+    for (uint8_t coverage : masks[0].levels[0])
+        sum += coverage;
+    const double mean = sum / static_cast<double>(masks[0].levels[0].size());
+    const double grown = complete ? MeanOfChannel(packed.levels[0], 16) : 0.0;
+    std::printf("     packed foam masks: a mask of 8 texels grown to 32 keeps its mean %.2f as %.2f\n", mean, grown);
+    Check(exact && std::fabs(grown - mean) <= 1.0,
+          "a wave-foam mask smaller than the rapids mask is packed with it: its own mip levels as they are, the finer "
+          "ones interpolated");
+}
+
+void CheckColouredMaskPacksItsAlpha()
+{
+    WaterMaskLevels coloured = PatternMask(8, 3);
+    const WaterMaskLevels coverage = coloured;
+    coloured.coloured = true;
+    for (std::vector<uint8_t>& level : coloured.levels)
+    {
+        std::vector<uint8_t> texels;
+        for (uint8_t alpha : level)
+            texels.insert(texels.end(), {10, 20, 30, alpha});
+        level = texels;
+    }
+    const WaterPackedMask packed = PackFoamMasks({coloured}, {0, kWaterNoIndex, kWaterNoIndex, kWaterNoIndex});
+    const WaterPackedMask plain = PackFoamMasks({coverage}, {0, kWaterNoIndex, kWaterNoIndex, kWaterNoIndex});
+    Check(packed.size == 8 && packed.levels == plain.levels, "a mask with its own colours packs its alpha as coverage");
 }
 
 struct TexturedScreenVertex
@@ -157,7 +202,7 @@ void CheckPackedMasksFilterLikeSeparateMasks(IDirect3DDevice9* dev)
     const std::vector<WaterMaskLevels> masks = {PatternMask(kFilterProbeMaskSide, 5),
                                                 PatternMask(kFilterProbeMaskSide, 6),
                                                 PatternMask(kFilterProbeMaskSide, 7)};
-    IDirect3DTexture9* packed = PackedMaskTexture(dev, PackWaveFoamMasks(masks, {0, 1, 2}));
+    IDirect3DTexture9* packed = PackedMaskTexture(dev, PackFoamMasks(masks, {0, 1, 2, kWaterNoIndex}));
     const Image packedImage = packed ? DrawRecedingPlane(dev, packed) : Image();
     int worst = packed ? 0 : 255;
     for (int slot = 0; slot < kWaveFoamMaskSlots && packed; ++slot)
@@ -186,6 +231,8 @@ void CheckPackedMasksFilterLikeSeparateMasks(IDirect3DDevice9* dev)
 void CheckWaveFoamMaskPacking(IDirect3DDevice9* dev)
 {
     CheckWaveFoamPacking();
+    CheckSmallerMasksGrow();
+    CheckColouredMaskPacksItsAlpha();
     IDirect3DStateBlock9* state = nullptr;
     IDirect3DSurface9* target = nullptr;
     dev->CreateStateBlock(D3DSBT_ALL, &state);

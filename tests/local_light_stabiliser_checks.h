@@ -281,7 +281,8 @@ void CheckLightsOutsideTheViewFreeTheirSlot()
     std::vector<LocalPointLight> lights = NineLightsAhead();
     lights.pop_back();
     lights.pop_back();
-    lights.push_back(StabiliserLight(9, 0.0f, 0.0f, -250.0f, 200.0f));
+    lights.push_back(StabiliserLight(9, 0.0f, 0.0f, -250.0f, kMaxLocalPointLightPeak));
+    lights.back().attenuation[2] = 0.0001f;
     LocalLightInputs inputs = CaptureOf(lights, camera);
     const bool behindRanksFirst = inputs.pointLights[0].nativeId == 9 && inputs.pointLightCount == 8;
     StepFrame(stabiliser, camera, 0.0, inputs);

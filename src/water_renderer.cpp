@@ -8,10 +8,14 @@
 
 #include "ps_vw_depth.h"
 #include "ps_vw_depth_packed.h"
+#include "ps_vw_ground_depth.h"
+#include "ps_vw_region_tag.h"
 #include "ps_vw_shade_high.h"
 #include "ps_vw_shade_low.h"
 #include "ps_vw_shade_mid.h"
+#include "ps_vw_underwater.h"
 #include "vs_fullscreen.h"
+#include "water_foam_strength.h"
 #include "water_glint.h"
 
 #include <algorithm>
@@ -33,6 +37,7 @@ constexpr DWORD kFirstSurfaceStage = 3;
 constexpr DWORD kFirstFoamStateStage = 7;
 constexpr DWORD kWaveFoamMaskStage = 11;
 constexpr DWORD kRippleStage = 12;
+constexpr DWORD kFlowStage = 13;
 constexpr DWORD kShoreFoamMaskStage = 14;
 constexpr DWORD kDepthFoamMaskStage = 15;
 constexpr int kShoreFoamSlot = static_cast<int>(WaterMaskSlot::ShoreFoam);
@@ -41,6 +46,20 @@ constexpr double kRippleGapSeconds = 1.0;
 constexpr float kRippleEdgeRampPerExtent = 1.0f / 16.0f;
 constexpr float kRippleFadeYards = 4.0f;
 constexpr DWORD kStencilAllBits = 0xFF;
+constexpr DWORD kStencilClassBits = 0x07;
+constexpr DWORD kStencilRegionBits = 0xF8;
+constexpr int kStencilRegionShift = 3;
+constexpr int kMaxRegionPresets = 31;
+constexpr int kNoRegion = -1;
+constexpr DWORD kRegionMapStage = 0;
+constexpr DWORD kTaggedWaterDepthStage = 1;
+constexpr UINT kRegionConstants = 2;
+constexpr float kRegionBehindCameraYards = 60.0f;
+constexpr float kMinHorizontalView = 0.5f;
+constexpr float kRegionDebugBase = 8.0f;
+constexpr float kSunGlintRoughness = 0.03f;
+constexpr float kSkyScatterShare = 14.0f / 15.0f;
+constexpr float kInteriorScatterLight = 0.25f;
 constexpr DWORD kColourWriteRgb = D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_GREEN | D3DCOLORWRITEENABLE_BLUE;
 constexpr DWORD kColourWriteAll = kColourWriteRgb | D3DCOLORWRITEENABLE_ALPHA;
 constexpr float kWaterMaxViewDepth = 65536.0f;
@@ -66,6 +85,10 @@ constexpr int kLowQuality = 1;
 constexpr int kSkyReflectionsOnlyVariant = 0;
 constexpr int kMaskUploadRetryPasses = 60;
 constexpr float kReflectionFogActive = 1.0f;
+constexpr float kLiquidMaterialLight = 2.45f;
+constexpr float kLiquidMaterialSun = 0.5f;
+constexpr float kFullHalo = 1.0f;
+constexpr double kUnderwaterLightLogSeconds = 5.0;
 constexpr int kFftResolutionLow = 128;
 constexpr int kFftResolution = 256;
 constexpr int kFftReferenceResolution = 256;
@@ -198,6 +221,11 @@ void BindPointSampler(IDirect3DDevice9* dev, DWORD stage, IDirect3DBaseTexture9*
     BindSampler(dev, stage, texture, address, D3DTEXF_POINT, D3DTEXF_NONE);
 }
 
+DWORD RegionStencil(int region)
+{
+    return static_cast<DWORD>(region + 1) << kStencilRegionShift;
+}
+
 RECT ViewportRect(const D3DVIEWPORT9& vp)
 {
     return {static_cast<LONG>(vp.X), static_cast<LONG>(vp.Y), static_cast<LONG>(vp.X + vp.Width),
@@ -251,6 +279,26 @@ bool BuildCommonConstants(const FrameInputs& in, const D3DSURFACE_DESC& depthDes
     return true;
 }
 
+Config UnderwaterFogSettings(const Config& cfg)
+{
+    Config water;
+    water.colorSpace = cfg.colorSpace;
+    water.classicPhase = cfg.classicPhase;
+    water.classicNoise = cfg.classicNoise;
+    water.maxDistance = cfg.maxDistance;
+    water.density = std::max(cfg.underwaterDensity, 0.0f);
+    water.sunScatter = std::max(cfg.underwaterSun, 0.0f);
+    water.moonScatter = std::max(cfg.underwaterSun, 0.0f);
+    water.stockFog = 0;
+    water.interiorAware = cfg.interiorAware;
+    water.interiorDensity = 1.0f;
+    water.azerothSkyColor = 0.0f;
+    water.outlandSkyColor = 0.0f;
+    water.northrendSkyColor = 0.0f;
+    water.tbcStartSkyColor = 0.0f;
+    return water;
+}
+
 float Saturate(float x)
 {
     return std::clamp(x, 0.0f, 1.0f);
@@ -280,6 +328,19 @@ void ClampedTint(const float* linearTint, float* rgb)
         rgb[c] = Saturate(linearTint[c]);
 }
 
+struct PackedFoamSources
+{
+    int32_t masks[kPackedFoamMasks];
+};
+
+PackedFoamSources PackedSourcesOf(const WaterPreset& preset)
+{
+    PackedFoamSources sources = {};
+    for (int mask = 0; mask < kPackedFoamMasks; ++mask)
+        sources.masks[mask] = preset.masks[static_cast<int>(kPackedFoamMaskSlot[mask])];
+    return sources;
+}
+
 float ScrollOffset(double seconds, int axis, float multiplier)
 {
     const double travelled = seconds * kWindDirection[axis] * multiplier;
@@ -292,7 +353,7 @@ uint32_t MipSide(uint32_t size, uint32_t level)
     return side ? side : 1;
 }
 
-bool FillMaskLevel(IDirect3DTexture9* texture, UINT level, const std::vector<uint8_t>& texels, uint32_t side,
+bool FillMaskLevel(IDirect3DTexture9* texture, UINT level, const WaterMaskLevels& mask, uint32_t side,
                    bool luminance)
 {
     D3DLOCKED_RECT locked = {};
@@ -300,11 +361,12 @@ bool FillMaskLevel(IDirect3DTexture9* texture, UINT level, const std::vector<uin
         return false;
     for (uint32_t y = 0; y < side; ++y)
     {
-        const uint8_t* source = texels.data() + static_cast<size_t>(y) * side;
+        const size_t rowBytes = static_cast<size_t>(side) * mask.TexelBytes();
+        const uint8_t* source = mask.levels[level].data() + y * rowBytes;
         auto* row = static_cast<uint8_t*>(locked.pBits) + static_cast<size_t>(y) * locked.Pitch;
-        if (luminance)
+        if (luminance || mask.coloured)
         {
-            std::memcpy(row, source, side);
+            std::memcpy(row, source, rowBytes);
             continue;
         }
         auto* argb = reinterpret_cast<DWORD*>(row);
@@ -322,7 +384,7 @@ IDirect3DTexture9* CreateMaskStaging(IDirect3DDevice9* dev, const WaterMaskLevel
     if (FAILED(dev->CreateTexture(size, size, levels, 0, format, D3DPOOL_SYSTEMMEM, &staging, nullptr)))
         return nullptr;
     for (UINT level = 0; level < levels; ++level)
-        if (!FillMaskLevel(staging, level, mask.levels[level], MipSide(size, level), format == D3DFMT_L8))
+        if (!FillMaskLevel(staging, level, mask, MipSide(size, level), format == D3DFMT_L8))
         {
             staging->Release();
             return nullptr;
@@ -382,6 +444,8 @@ IDirect3DTexture9* CreateMaskTexture(IDirect3DDevice9* dev, const WaterMaskLevel
     const UINT size = mask.info.size;
     for (D3DFORMAT format : {D3DFMT_L8, D3DFMT_A8R8G8B8})
     {
+        if (mask.coloured && format == D3DFMT_L8)
+            continue;
         IDirect3DTexture9* texture = nullptr;
         if (FAILED(dev->CreateTexture(size, size, levels, 0, format, D3DPOOL_DEFAULT, &texture, nullptr)))
             continue;
@@ -456,7 +520,11 @@ void WaterRenderer::ReleaseDefaultPool()
 {
     ReleaseTargets();
     m_gpuTimer.Release();
+    m_groundDepthTimer.Release();
+    m_groundDepthKept = false;
     ReleaseMasks();
+    m_flowFailed = false;
+    m_regionFailed = false;
     SafeRelease(m_sceneColour);
     SafeRelease(m_sceneDepth);
     SafeRelease(m_waterDepth);
@@ -483,7 +551,14 @@ void WaterRenderer::ReleaseAll()
     SafeRelease(m_packedDepthCopy);
     for (auto*& shader : m_shade)
         SafeRelease(shader);
+    SafeRelease(m_underwater);
+    SafeRelease(m_regionTag);
+    SafeRelease(m_groundDepthCopy);
     SafeRelease(m_flat);
+    SafeRelease(m_flow);
+    m_flowWindow = {};
+    SafeRelease(m_regionMap);
+    m_regionMapId = -1;
     m_fft.ReleaseAll();
     m_ripples.ReleaseAll();
 }
@@ -522,6 +597,9 @@ bool WaterRenderer::EnsureShaders(IDirect3DDevice9* dev)
         {"ps_vw_shade_low", g_ps_vw_shade_low, &m_shade[0]},
         {"ps_vw_shade_mid", g_ps_vw_shade_mid, &m_shade[1]},
         {"ps_vw_shade_high", g_ps_vw_shade_high, &m_shade[2]},
+        {"ps_vw_underwater", g_ps_vw_underwater, &m_underwater},
+        {"ps_vw_region_tag", g_ps_vw_region_tag, &m_regionTag},
+        {"ps_vw_ground_depth", g_ps_vw_ground_depth, &m_groundDepthCopy},
     };
     static const D3DVERTEXELEMENT9 kElements[] = {
         {0, 0, D3DDECLTYPE_FLOAT4, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_POSITION, 0},
@@ -587,6 +665,12 @@ bool WaterRenderer::EnsureStateBlock(IDirect3DDevice9* dev)
     return true;
 }
 
+bool WaterRenderer::CreateWaterDepthCopy(IDirect3DDevice9* dev, UINT w, UINT h)
+{
+    m_waterDepthHoldsGround = CreateTarget(dev, w, h, D3DFMT_G32R32F, &m_waterDepth);
+    return m_waterDepthHoldsGround || CreateTarget(dev, w, h, D3DFMT_R32F, &m_waterDepth);
+}
+
 bool WaterRenderer::EnsureCopies(IDirect3DDevice9* dev, IDirect3DSurface9* target, UINT w, UINT h)
 {
     if (m_sceneColour && m_copyW == w && m_copyH == h && m_packedDepthForcedCopies == g_packedDepthForced)
@@ -595,6 +679,7 @@ bool WaterRenderer::EnsureCopies(IDirect3DDevice9* dev, IDirect3DSurface9* targe
     SafeRelease(m_sceneDepth);
     SafeRelease(m_waterDepth);
     m_copyW = m_copyH = 0;
+    m_groundDepthKept = false;
     if (m_copyFailed)
         return Skip("water copies unavailable");
     D3DSURFACE_DESC desc = {};
@@ -602,12 +687,13 @@ bool WaterRenderer::EnsureCopies(IDirect3DDevice9* dev, IDirect3DSurface9* targe
     const bool colour = CreateTarget(dev, w, h, desc.Format, &m_sceneColour) ||
                         CreateTarget(dev, w, h, D3DFMT_A8R8G8B8, &m_sceneColour);
     m_packedDepth = g_packedDepthForced || !CreateTarget(dev, w, h, D3DFMT_R32F, &m_sceneDepth) ||
-                    !CreateTarget(dev, w, h, D3DFMT_R32F, &m_waterDepth);
+                    !CreateWaterDepthCopy(dev, w, h);
     bool depth = !m_packedDepth;
     if (m_packedDepth)
     {
         SafeRelease(m_sceneDepth);
         SafeRelease(m_waterDepth);
+        m_waterDepthHoldsGround = false;
         depth = CreateTarget(dev, w, h, D3DFMT_A8R8G8B8, &m_sceneDepth) &&
                 CreateTarget(dev, w, h, D3DFMT_A8R8G8B8, &m_waterDepth);
     }
@@ -627,8 +713,9 @@ bool WaterRenderer::EnsureCopies(IDirect3DDevice9* dev, IDirect3DSurface9* targe
     m_loggedCopyW = w;
     m_loggedCopyH = h;
     m_loggedPackedDepth = m_packedDepth;
-    LogWrite(newCopies ? LogLevel::Info : LogLevel::Debug, "water copies: %ux%u, depth %s", w, h,
-             m_packedDepth ? "packed rgba8" : "r32f");
+    LogWrite(newCopies ? LogLevel::Info : LogLevel::Debug, "water copies: %ux%u, depth %s%s", w, h,
+             m_packedDepth ? "packed rgba8" : "r32f",
+             m_waterDepthHoldsGround ? ", the shore foam's beside the water's" : "");
     return true;
 }
 
@@ -652,31 +739,193 @@ bool WaterRenderer::EnsureFlatTexture(IDirect3DDevice9* dev)
     return true;
 }
 
+bool WaterRenderer::FillFlowTexture(const FlowWindow& window)
+{
+    D3DLOCKED_RECT locked = {};
+    if (FAILED(m_flow->LockRect(0, &locked, nullptr, 0)))
+        return false;
+    const size_t texelsPerRow = static_cast<size_t>(locked.Pitch) / sizeof(FlowTexel);
+    for (int y = 0; y < kFlowWindowTiles; ++y)
+        for (int x = 0; x < kFlowWindowTiles; ++x)
+            GlobalWaterFlow().CopyTile(window.mapId, window.first.x + x, window.first.y + y,
+                                       static_cast<FlowTexel*>(locked.pBits) +
+                                           (static_cast<size_t>(y) * texelsPerRow + x) * kFlowTileTexels,
+                                       texelsPerRow);
+    m_flow->UnlockRect(0);
+    return true;
+}
+
+void WaterRenderer::EnsureFlowWindow(IDirect3DDevice9* dev)
+{
+    const WaterFlowData& data = GlobalWaterFlow();
+    if (!data.Loaded() || !(m_cfg.waterFlow > 0.0f) || m_flowFailed)
+    {
+        m_flowWindow = {};
+        return;
+    }
+    FlowWindow window = data.WindowAround(m_in.mapId, m_in.camPos);
+    const bool current = m_flow && window.SamePlace(m_flowWindow) && m_flowRevision == data.Revision();
+    if (current || !window.anyFlow)
+    {
+        m_flowWindow = window;
+        m_flowRevision = current ? m_flowRevision : 0;
+        return;
+    }
+    if (!m_flow && FAILED(dev->CreateTexture(kFlowWindowTexels, kFlowWindowTexels, 1, 0, D3DFMT_A8L8, D3DPOOL_MANAGED,
+                                             &m_flow, nullptr)))
+        m_flow = nullptr;
+    if (!m_flow || !FillFlowTexture(window))
+    {
+        m_flowFailed = true;
+        window.anyFlow = false;
+        VF_LOG_ERROR("river flow texture failed; rivers stay still until the device is reset");
+    }
+    else
+        VF_LOG_INFO("river flow: map %d, tiles %d_%d to %d_%d around the camera", window.mapId, window.first.x,
+                    window.first.y, window.first.x + kFlowWindowTiles - 1, window.first.y + kFlowWindowTiles - 1);
+    m_flowWindow = window;
+    m_flowRevision = data.Revision();
+}
+
+bool WaterRenderer::FillRegionMap(const std::vector<WaterRegionChunk>& chunks)
+{
+    D3DLOCKED_RECT locked = {};
+    if (FAILED(m_regionMap->LockRect(0, &locked, nullptr, 0)))
+        return false;
+    auto* texels = static_cast<uint8_t*>(locked.pBits);
+    for (int row = 0; row < kMapGridChunks; ++row)
+        std::memset(texels + row * locked.Pitch, 0, kMapGridChunks);
+    for (const WaterRegionChunk& chunk : chunks)
+    {
+        const int preset = GlobalWaterData().PresetIndexOf(chunk.foreverLiquidId);
+        if (preset < 0 || preset >= kMaxRegionPresets)
+            continue;
+        texels[chunk.row * locked.Pitch + chunk.column] = static_cast<uint8_t>(preset + 1);
+        RegionChunk placed = {{}, preset};
+        MapChunkCentre(chunk, placed.centre);
+        m_regionChunks.push_back(placed);
+    }
+    m_regionMap->UnlockRect(0);
+    return true;
+}
+
+void WaterRenderer::EnsureRegionMap(IDirect3DDevice9* dev)
+{
+    const WaterRegions& regions = GlobalWaterRegions();
+    const uint32_t waterRevision = GlobalWaterData().Revision();
+    if (m_regionFailed || (m_regionMapId == m_in.mapId && m_regionRevision == regions.Revision() &&
+                           m_regionWaterRevision == waterRevision))
+        return;
+    m_regionMapId = m_in.mapId;
+    m_regionRevision = regions.Revision();
+    m_regionWaterRevision = waterRevision;
+    m_regionChunks.clear();
+    const std::vector<WaterRegionChunk> chunks = regions.ChunksOf(m_in.mapId);
+    if (chunks.empty())
+        return;
+    if (!m_regionMap && FAILED(dev->CreateTexture(kMapGridChunks, kMapGridChunks, 1, 0, D3DFMT_L8, D3DPOOL_MANAGED,
+                                                  &m_regionMap, nullptr)))
+        m_regionMap = nullptr;
+    if (!m_regionMap || !FillRegionMap(chunks))
+    {
+        m_regionFailed = true;
+        m_regionChunks.clear();
+        VF_LOG_ERROR("water region texture failed; one lake and one river type until the device is reset");
+        return;
+    }
+    VF_LOG_INFO("water regions: map %d, %u chunks with their own water type", m_in.mapId,
+                static_cast<unsigned>(m_regionChunks.size()));
+}
+
+uint32_t WaterRenderer::RegionPresetsInView() const
+{
+    if (!m_draws[static_cast<int>(WaterClass::Lake)] && !m_draws[static_cast<int>(WaterClass::River)])
+        return 0;
+    const float forward[3] = {m_in.camTarget[0] - m_in.camPos[0], m_in.camTarget[1] - m_in.camPos[1],
+                              m_in.camTarget[2] - m_in.camPos[2]};
+    const float length = std::sqrt(forward[0] * forward[0] + forward[1] * forward[1] + forward[2] * forward[2]);
+    const float horizontal = std::sqrt(forward[0] * forward[0] + forward[1] * forward[1]);
+    const bool facesAway = length > 0.0f && horizontal > kMinHorizontalView * length;
+    const float reach = m_in.farClip + kMapChunkYards;
+    uint32_t presets = 0;
+    for (const RegionChunk& chunk : m_regionChunks)
+    {
+        const float x = chunk.centre[0] - m_in.camPos[0];
+        const float y = chunk.centre[1] - m_in.camPos[1];
+        if (x * x + y * y > reach * reach)
+            continue;
+        if (facesAway && x * forward[0] + y * forward[1] < -kRegionBehindCameraYards * horizontal)
+            continue;
+        presets |= 1u << chunk.preset;
+    }
+    return presets;
+}
+
+const WaterPreset* WaterRenderer::PresetAt(WaterClass waterClass, const float* worldPosition) const
+{
+    const WaterData& data = GlobalWaterData();
+    const bool regional = waterClass == WaterClass::Lake || waterClass == WaterClass::River;
+    const int region =
+        regional ? data.PresetIndexOf(GlobalWaterRegions().LiquidAt(m_in.mapId, worldPosition)) : kWaterNoIndex;
+    return region >= 0 ? &data.Presets()[static_cast<size_t>(region)] : data.Preset(waterClass);
+}
+
 void WaterRenderer::PlanFoamMasks(const WaterData& data)
 {
     ReleaseMasks();
-    auto plan = [this](const int32_t (&sources)[kWaveFoamMaskSlots], bool packed) {
+    auto plan = [this](const int32_t (&sources)[kPackedFoamMasks], bool packed) {
         for (const FoamMaskTexture& mask : m_foamMasks)
             if (mask.packed == packed && std::equal(std::begin(sources), std::end(sources), mask.sources))
                 return;
-        FoamMaskTexture mask = {{sources[0], sources[1], sources[2]}, packed, {}, nullptr};
+        FoamMaskTexture mask = {{sources[0], sources[1], sources[2], sources[3]}, packed, {}, nullptr, false};
         m_foamMasks.push_back(mask);
     };
     for (const WaterPreset& preset : data.Presets())
     {
-        const int32_t wave[kWaveFoamMaskSlots] = {preset.masks[static_cast<int>(WaterMaskSlot::HighFoam)],
-                                                   preset.masks[static_cast<int>(WaterMaskSlot::MidFoam)],
-                                                   preset.masks[static_cast<int>(WaterMaskSlot::LowFoam)]};
-        if (std::any_of(std::begin(wave), std::end(wave), [](int32_t index) { return index >= 0; }))
-            plan(wave, true);
+        const PackedFoamSources sources = PackedSourcesOf(preset);
+        if (std::any_of(std::begin(sources.masks), std::end(sources.masks), [](int32_t index) { return index >= 0; }))
+            plan(sources.masks, true);
         for (int slot : {kShoreFoamSlot, kDepthFoamSlot})
         {
-            const int32_t single[kWaveFoamMaskSlots] = {preset.masks[slot], kWaterNoIndex, kWaterNoIndex};
+            const int32_t single[kPackedFoamMasks] = {preset.masks[slot], kWaterNoIndex, kWaterNoIndex,
+                                                      kWaterNoIndex};
             if (single[0] >= 0)
                 plan(single, false);
         }
     }
     m_masksPlanned = true;
+}
+
+void WaterRenderer::RequireMasksOf(const WaterPreset& preset)
+{
+    const PackedFoamSources sources = PackedSourcesOf(preset);
+    for (FoamMaskTexture& mask : m_foamMasks)
+    {
+        const bool used = mask.packed
+                              ? std::equal(std::begin(sources.masks), std::end(sources.masks), mask.sources)
+                              : mask.sources[0] == preset.masks[kShoreFoamSlot] ||
+                                    mask.sources[0] == preset.masks[kDepthFoamSlot];
+        if (!used || mask.drawn)
+            continue;
+        mask.drawn = true;
+        m_masksUploaded = false;
+    }
+}
+
+void WaterRenderer::RequireDrawnMasks(const WaterData& data)
+{
+    for (int index = 1; index < kWaterClassCount; ++index)
+        if (const WaterPreset* preset = m_draws[index] ? data.Preset(static_cast<WaterClass>(index)) : nullptr)
+            RequireMasksOf(*preset);
+    for (size_t index = 0; index < data.Presets().size() && index < kMaxRegionPresets; ++index)
+        if (m_regionPresets & (1u << index))
+            RequireMasksOf(data.Presets()[index]);
+}
+
+int WaterRenderer::RequiredMasks() const
+{
+    return static_cast<int>(std::count_if(m_foamMasks.begin(), m_foamMasks.end(),
+                                          [](const FoamMaskTexture& mask) { return mask.drawn; }));
 }
 
 void WaterRenderer::EnsureMasks(IDirect3DDevice9* dev)
@@ -687,6 +936,7 @@ void WaterRenderer::EnsureMasks(IDirect3DDevice9* dev)
         PlanFoamMasks(data);
         m_maskRevision = data.Revision();
     }
+    RequireDrawnMasks(data);
     if (m_masksUploaded)
         return;
     if (m_maskRetryPasses > 0)
@@ -697,9 +947,11 @@ void WaterRenderer::EnsureMasks(IDirect3DDevice9* dev)
     int uploaded = 0;
     for (FoamMaskTexture& mask : m_foamMasks)
     {
+        if (!mask.drawn)
+            continue;
         if (!mask.texture && mask.packed)
         {
-            const WaterPackedMask packed = PackWaveFoamMasks(data.Masks(), mask.sources);
+            const WaterPackedMask packed = PackFoamMasks(data.Masks(), mask.sources);
             mask.texture = CreatePackedMaskTexture(dev, packed);
             std::copy(std::begin(packed.present), std::end(packed.present), mask.present);
         }
@@ -757,10 +1009,12 @@ const WaterRenderer::FoamMaskTexture* WaterRenderer::SingleMask(int32_t index) c
     return nullptr;
 }
 
-const WaterRenderer::FoamMaskTexture* WaterRenderer::WaveFoamMasks(const WaterPreset& preset) const
+const WaterRenderer::FoamMaskTexture* WaterRenderer::PackedMasks(const WaterPreset& preset) const
 {
+    const PackedFoamSources sources = PackedSourcesOf(preset);
     for (const FoamMaskTexture& mask : m_foamMasks)
-        if (mask.packed && mask.texture && std::equal(mask.sources, mask.sources + kWaveFoamMaskSlots, preset.masks))
+        if (mask.packed && mask.texture &&
+            std::equal(std::begin(sources.masks), std::end(sources.masks), mask.sources))
             return &mask;
     return nullptr;
 }
@@ -775,7 +1029,7 @@ bool WaterRenderer::MaskPresent(const WaterPreset& preset, int slot) const
 {
     if (slot >= kWaveFoamMaskSlots)
         return MaskTexture(preset.masks[slot]) != nullptr;
-    const FoamMaskTexture* wave = WaveFoamMasks(preset);
+    const FoamMaskTexture* wave = PackedMasks(preset);
     return wave && wave->present[slot];
 }
 
@@ -901,6 +1155,74 @@ void WaterRenderer::CopyLinearDepth(IDirect3DDevice9* dev, IDirect3DTexture9* de
     DrawFullscreenTriangle(dev);
 }
 
+void WaterRenderer::CopyWaterDepth(IDirect3DDevice9* dev, IDirect3DTexture9* depthTexture)
+{
+    if (m_groundDepthKept)
+        dev->SetRenderState(D3DRS_COLORWRITEENABLE, D3DCOLORWRITEENABLE_RED);
+    CopyLinearDepth(dev, depthTexture, m_waterDepth);
+    dev->SetRenderState(D3DRS_COLORWRITEENABLE, kColourWriteAll);
+}
+
+void WaterRenderer::CopyGroundDepth(IDirect3DDevice9* dev, IDirect3DTexture9* depthTexture, const D3DVIEWPORT9& vp,
+                                    const D3DSURFACE_DESC& depthDesc)
+{
+    SetTarget(dev, m_waterDepth);
+    dev->SetRenderState(D3DRS_COLORWRITEENABLE, D3DCOLORWRITEENABLE_GREEN);
+    dev->SetPixelShader(m_groundDepthCopy);
+    const Float4 placement = {static_cast<float>(vp.X), static_cast<float>(vp.Y),
+                              1.0f / static_cast<float>(depthDesc.Width), 1.0f / static_cast<float>(depthDesc.Height)};
+    dev->SetPixelShaderConstantF(0, &placement.x, 1);
+    BindPointSampler(dev, 0, depthTexture, D3DTADDRESS_CLAMP);
+    DrawFullscreenTriangle(dev);
+}
+
+void WaterRenderer::StartFrame()
+{
+    m_groundDepthKept = false;
+    m_framesSinceShaded = std::min(m_framesSinceShaded + 1, kWaterFramesBeforeGroundDepthStops);
+}
+
+bool WaterRenderer::WantsGroundDepth() const
+{
+    return m_framesSinceShaded < kWaterFramesBeforeGroundDepthStops && m_waterDepthHoldsGround && m_waterDepth &&
+           m_groundDepthCopy && m_state;
+}
+
+bool WaterRenderer::KeepGroundDepth(IDirect3DDevice9* dev, const SceneDepth& depth)
+{
+    m_groundDepthKept = false;
+    D3DVIEWPORT9 vp = {};
+    if (!WantsGroundDepth() || m_armed || !dev || !depth.texture || !depth.bound ||
+        dev->TestCooperativeLevel() != D3D_OK || FAILED(dev->GetViewport(&vp)) || vp.Width != m_copyW ||
+        vp.Height != m_copyH)
+        return false;
+    SaveTargets(dev);
+    D3DSURFACE_DESC depthDesc = {};
+    if (!UsableTargets(depth.bound, vp, depthDesc))
+    {
+        ReleaseTargets();
+        return false;
+    }
+    if (LogEnabled(LogLevel::Info))
+        m_groundDepthTimer.Begin(dev);
+    CaptureClientState();
+    for (DWORD i = 1; i < kMaxRenderTargets; ++i)
+        dev->SetRenderTarget(i, nullptr);
+    m_groundDepthKept = depth.Refresh(dev);
+    if (m_groundDepthKept)
+    {
+        dev->SetDepthStencilSurface(nullptr);
+        SetPassState(dev);
+        CopyGroundDepth(dev, depth.texture, vp, depthDesc);
+    }
+    RestoreTargets(dev);
+    if (m_groundDepthKept)
+        m_groundDepthTimer.End();
+    else
+        m_groundDepthTimer.Cancel();
+    return m_groundDepthKept;
+}
+
 void WaterRenderer::ClearWaterStencil(IDirect3DDevice9* dev, IDirect3DSurface9* target,
                                       IDirect3DSurface9* depthSurface, const D3DVIEWPORT9& vp)
 {
@@ -967,7 +1289,6 @@ bool WaterRenderer::Begin(IDirect3DDevice9* dev, const SceneDepth& depth, const 
         ReleaseTargets();
         return Skip("view matrix not invertible");
     }
-    EnsureMasks(dev);
 
     if (LogEnabled(LogLevel::Info))
         m_gpuTimer.Begin(dev);
@@ -996,6 +1317,7 @@ bool WaterRenderer::Begin(IDirect3DDevice9* dev, const SceneDepth& depth, const 
     m_in = in;
     m_water = water;
     m_cfg = ConfigForFrame(cfg, in);
+    EnsureFlowWindow(dev);
     std::fill(std::begin(m_draws), std::end(m_draws), 0u);
     m_armed = true;
     return true;
@@ -1027,6 +1349,15 @@ void WaterRenderer::Abort(IDirect3DDevice9* dev)
     m_armed = false;
 }
 
+uint32_t WaterRenderer::TilesOf(const WaterPreset& preset)
+{
+    uint32_t mask = 0;
+    for (int32_t tile : preset.tiles)
+        if (tile >= 0 && tile < kWaterMaxTiles && static_cast<size_t>(tile) < GlobalWaterData().Tiles().size())
+            mask |= 1u << tile;
+    return mask;
+}
+
 bool WaterRenderer::AnyClassDrawn() const
 {
     for (int index = 1; index < kWaterClassCount; ++index)
@@ -1042,12 +1373,12 @@ uint32_t WaterRenderer::DrawnTileMask() const
     for (int index = 1; index < kWaterClassCount; ++index)
     {
         const WaterPreset* preset = m_draws[index] ? data.Preset(static_cast<WaterClass>(index)) : nullptr;
-        if (!preset)
-            continue;
-        for (int32_t tile : preset->tiles)
-            if (tile >= 0 && tile < kWaterMaxTiles && static_cast<size_t>(tile) < data.Tiles().size())
-                mask |= 1u << tile;
+        if (preset)
+            mask |= TilesOf(*preset);
     }
+    for (size_t index = 0; index < data.Presets().size() && index < kMaxRegionPresets; ++index)
+        if (m_regionPresets & (1u << index))
+            mask |= TilesOf(data.Presets()[index]);
     return mask;
 }
 
@@ -1170,6 +1501,13 @@ void WaterRenderer::LogWaveState()
     m_waveStateLogged = true;
 }
 
+WaterRenderer::Float4 WaterRenderer::DepthDecode() const
+{
+    const float packedUnit = kWaterMaxViewDepth / kPackedDepthLevels * kByteMax;
+    return m_packedDepth ? Float4{packedUnit * kHighByteWeight, packedUnit * kMidByteWeight, packedUnit, 0.0f}
+                         : Float4{1.0f, 0.0f, 0.0f, m_groundDepthKept ? 1.0f : 0.0f};
+}
+
 void WaterRenderer::FillClassConstants(ShadingConstants& c, const WaterPreset& preset, WaterClass waterClass,
                                        double seconds) const
 {
@@ -1198,9 +1536,27 @@ void WaterRenderer::FillClassConstants(ShadingConstants& c, const WaterPreset& p
     if (noSun)
         LinearColour(m_in.ambientColor, ambient);
 
+    float disc[3];
+    LinearColour(m_in.lightIsMoon ? m_in.directColor : m_in.sunColor, disc);
+    float direct[3];
+    LinearColour(m_in.directColor, direct);
+    float glint[3];
+    WaterGlintColour(direct, disc, m_in.lightIsMoon, kMoonLightScale, glint);
+    c.glintColour = {glint[0], glint[1], glint[2], WaterGlintDiscAlpha(m_cfg.waterGlintWidth)};
     c.light = {toLight[0], toLight[1], toLight[2], sunVisibility};
     c.sunColour = {sun[0], sun[1], sun[2], sunTransmission};
-    c.ambient = {ambient[0], ambient[1], ambient[2], 0.0f};
+    const float encodedMoonScale = m_in.lightIsMoon ? std::pow(kMoonLightScale, 1.0f / kDisplayGamma) : 1.0f;
+    float clientSun[3];
+    float clientAmbient[3];
+    UnpackColor(m_in.directColor, clientSun);
+    UnpackColor(m_in.ambientColor, clientAmbient);
+    c.clientSunEncoded = {clientSun[0] * encodedMoonScale, clientSun[1] * encodedMoonScale,
+                          clientSun[2] * encodedMoonScale, 0.0f};
+    c.clientAmbientEncoded = {clientAmbient[0], clientAmbient[1], clientAmbient[2], 0.0f};
+    const float skyScatter[3] = {ambient[0] * kSkyScatterShare, ambient[1] * kSkyScatterShare,
+                                 ambient[2] * kSkyScatterShare};
+    c.skyScatter = noSun ? Float4{kInteriorScatterLight, kInteriorScatterLight, kInteriorScatterLight, 0.0f}
+                         : Float4{skyScatter[0], skyScatter[1], skyScatter[2], 0.0f};
     c.isotropicLight = noSun ? Float4{1.0f, 1.0f, 1.0f, 0.0f}
                              : Float4{ambient[0] + sunVisibility * sun[0], ambient[1] + sunVisibility * sun[1],
                                       ambient[2] + sunVisibility * sun[2], 0.0f};
@@ -1236,14 +1592,14 @@ void WaterRenderer::FillClassConstants(ShadingConstants& c, const WaterPreset& p
     c.scatteringTop = towardZone(preset.scatteringTop, closeWater, preset.scatteringTop[3]);
     c.scatteringBottom = towardZone(preset.scatteringBottom, farWater, preset.scatteringBottom[3]);
 
-    const float foam = std::max(m_cfg.waterFoam, 0.0f);
+    const float foam = WaterFoamStrength(m_cfg, waterClass);
     c.depthFadeFoam = {std::max(preset.depthFadeFoam[0], 0.0f) * foam, preset.depthFadeFoam[1],
                        preset.depthFadeFoam[2], 0.0f};
     c.shoreFoam = {std::max(preset.shoreFoam[0], 0.0f) * foam, preset.shoreFoam[1], preset.shoreFoam[2],
                    kShoreDistancePerDepth};
     c.waveFoam = {std::max(preset.waveFoam[0], 0.0f) * foam, 0.0f, 0.0f, 0.0f};
     c.waveFoamScaling = {preset.waveFoamScaling[0], preset.waveFoamScaling[1], preset.waveFoamScaling[2], 0.0f};
-    c.surfaceResponse = {preset.roughness[0], preset.roughness[1], preset.roughness[2] * m_cfg.waterReflections,
+    c.surfaceResponse = {kSunGlintRoughness, preset.roughness[1], preset.roughness[2] * m_cfg.waterReflections,
                          WaterGlintStrength(m_cfg.waterSpecular, m_cfg.waterMoonGlint, m_in.lightIsMoon)};
 
     float inverse[kWaterPresetTiles] = {};
@@ -1265,14 +1621,28 @@ void WaterRenderer::FillClassConstants(ShadingConstants& c, const WaterPreset& p
                          ScrollOffset(seconds, 1, preset.depthFadeFoam[3]), 0.0f, 0.0f};
     if (!noSun)
         c.reflectionFog = m_reflectionFog;
-    const float packedUnit = kWaterMaxViewDepth / kPackedDepthLevels * kByteMax;
-    c.depthDecode = m_packedDepth ? Float4{packedUnit * kHighByteWeight, packedUnit * kMidByteWeight, packedUnit, 0.0f}
-                                  : Float4{1.0f, 0.0f, 0.0f, 0.0f};
+    c.depthDecode = DepthDecode();
     c.rippleWindow = m_rippleWindow;
     c.rippleShape = m_rippleShape;
     c.rippleFade = m_rippleFade;
     c.glintShadow = {noSun ? 0.0f : Saturate(m_in.celestialShadow.hidden), m_in.celestialShadow.occluderDistance,
                      0.0f, 0.0f};
+    const bool flows = FlowDrawn() && waterClass != WaterClass::Interior;
+    c.flowWindow = {static_cast<float>(m_flowWindow.first.x), static_cast<float>(m_flowWindow.first.y),
+                    flows ? m_cfg.waterFlow : 0.0f, static_cast<float>(seconds - std::floor(seconds))};
+    const FoamMaskTexture* packed = PackedMasks(preset);
+    if (flows && packed && packed->present[kPackedRapidsMask])
+    {
+        const WaterMask& info = data.Masks()[packed->sources[kPackedRapidsMask]].info;
+        float low[3];
+        float high[3];
+        ClampedTint(info.tintLow, low);
+        ClampedTint(info.tintHigh, high);
+        c.rapidsTintLow = {low[0], low[1], low[2], 0.0f};
+        c.rapidsTintHigh = {high[0], high[1], high[2], 0.0f};
+        c.rapidsFoam = {std::max(preset.flow[0], 0.0f) * foam, preset.flow[1],
+                        ScrollOffset(seconds, 0, preset.flow[2]), ScrollOffset(seconds, 1, preset.flow[2])};
+    }
     for (int slot = 0; slot < kWaterShadedMaskSlots; ++slot)
     {
         const int32_t mask = preset.masks[slot];
@@ -1284,7 +1654,8 @@ void WaterRenderer::FillClassConstants(ShadingConstants& c, const WaterPreset& p
         ClampedTint(info.tintLow, low);
         ClampedTint(info.tintHigh, high);
         c.maskTints[slot * 2] = {low[0], low[1], low[2], 1.0f};
-        c.maskTints[slot * 2 + 1] = {high[0], high[1], high[2], 0.0f};
+        const bool ownColours = slot >= kWaveFoamMaskSlots && data.Masks()[mask].coloured;
+        c.maskTints[slot * 2 + 1] = {high[0], high[1], high[2], ownColours ? 1.0f : 0.0f};
     }
 }
 
@@ -1298,7 +1669,65 @@ void WaterRenderer::BuildReflectionFog()
                              GlobalFogData().Resolve(m_in.mapId, m_in.camPos, m_in.dayFraction, m_in.lightParams,
                                                      authored);
     const FogParams fog = WithMeanNoise(BuildFogParams(m_in, m_cfg, hasAuthored ? &authored : nullptr));
-    const float exposure = fog.authored ? m_cfg.classicExposure : m_cfg.exposure;
+    UploadReflectionFog(fog, fog.authored ? m_cfg.classicExposure : m_cfg.exposure);
+}
+
+bool WaterRenderer::BuildUnderwaterFog()
+{
+    m_reflectionFog = {};
+    LightParamsSelection selection = m_in.lightParams;
+    selection.underWater = true;
+    AuthoredFog authored = {};
+    const bool hasFog =
+        m_cfg.dataMode == 1 &&
+        GlobalFogData().Resolve(m_in.mapId, m_in.camPos, m_in.dayFraction, selection, authored) &&
+        authored.layerCount > 0;
+    NoteUnderwaterFog(hasFog ? &authored : nullptr);
+    if (!hasFog)
+        return false;
+    FrameInputs in = m_in;
+    in.zoneHalo.sun = kFullHalo;
+    in.zoneHalo.moon = kFullHalo;
+    UploadReflectionFog(WithMeanNoise(BuildFogParams(in, UnderwaterFogSettings(m_cfg), &authored)),
+                        std::max(m_cfg.underwaterBrightness, 0.0f));
+    return true;
+}
+
+void WaterRenderer::NoteUnderwaterFog(const AuthoredFog* authored)
+{
+    int strongest = 0;
+    for (int i = 1; authored && i < authored->lightCount; ++i)
+        if (authored->lightWeights[i] > authored->lightWeights[strongest])
+            strongest = i;
+    const uint32_t light = authored && authored->lightCount > 0 ? authored->lightIds[strongest] : 0;
+    const double now = QpcSeconds();
+    if (light == m_loggedUnderwaterLight ||
+        (m_underwaterLightLogged >= 0.0 && now - m_underwaterLightLogged < kUnderwaterLightLogSeconds))
+        return;
+    m_loggedUnderwaterLight = light;
+    m_underwaterLightLogged = now;
+    if (!authored)
+    {
+        VF_LOG_INFO("under water: no light of map %d holds fog for the water; the liquid's own colours are drawn",
+                    m_in.mapId);
+        return;
+    }
+    char layers[kSummaryTextSize] = {};
+    for (int i = 0; i < authored->layerCount; ++i)
+    {
+        const AuthoredLayer& layer = authored->layers[i];
+        const size_t used = std::strlen(layers);
+        std::snprintf(layers + used, sizeof(layers) - used, "%s%.2f from %.0f yd", used ? ", " : "", layer.density,
+                      layer.start);
+    }
+    const AuthoredLayer& ground = authored->layers[authored->layerCount - 1];
+    VF_LOG_INFO("under water: fog of light %u (%.0f%% of %d lights), densities %s; colour of the last %.2f %.2f %.2f",
+                light, authored->lightWeights[strongest] * 100.0f, authored->lightCount, layers, ground.emissive[0],
+                ground.emissive[1], ground.emissive[2]);
+}
+
+void WaterRenderer::UploadReflectionFog(const FogParams& fog, float exposure)
+{
     auto linearScattered = [&fog, exposure](const float* rgb) {
         float out[3];
         for (int c = 0; c < 3; ++c)
@@ -1327,6 +1756,92 @@ void WaterRenderer::BuildReflectionFog()
     m_reflectionFog.range = {fog.maxDistance, fog.maxDistance, 0.0f, kReflectionFogActive};
 }
 
+bool WaterRenderer::ShadeUnderwater(IDirect3DDevice9* dev, const SceneDepth& depth, const FrameInputs& in,
+                                    const WaterInputs& water, const Config& cfg, WaterClass waterClass)
+{
+    m_skip = "";
+    if (m_armed)
+        Abort(dev);
+    const WaterData& data = GlobalWaterData();
+    if (!data.Loaded() || !data.Preset(waterClass))
+        return Skip("no water preset for the camera's liquid");
+    if (!dev || !depth.texture || !depth.bound)
+        return Skip("fog depth unavailable");
+    if (dev->TestCooperativeLevel() != D3D_OK)
+        return Skip("device not ready");
+    if (!EnsureShaders(dev) || !EnsureStateBlock(dev) || !EnsureFlatTexture(dev))
+        return false;
+    SaveTargets(dev);
+    D3DSURFACE_DESC depthDesc = {};
+    const D3DVIEWPORT9& vp = in.viewport;
+    if (!UsableTargets(depth.bound, vp, depthDesc) || !EnsureCopies(dev, m_saved.colour[0], vp.Width, vp.Height))
+    {
+        ReleaseTargets();
+        return false;
+    }
+    if (!BuildCommonConstants(in, depthDesc, m_common))
+    {
+        ReleaseTargets();
+        return Skip("view matrix not invertible");
+    }
+    m_in = in;
+    m_water = water;
+    m_cfg = ConfigForFrame(cfg, in);
+    EnsureFlowWindow(dev);
+    CaptureClientState();
+    for (DWORD i = 1; i < kMaxRenderTargets; ++i)
+        dev->SetRenderTarget(i, nullptr);
+    const bool colourCopied = CopySceneColour(dev, m_saved.colour[0], vp);
+    if (!colourCopied || !depth.Refresh(dev))
+    {
+        RestoreTargets(dev);
+        return Skip(colourCopied ? "multisampled depth copy failed" : "scene colour copy failed");
+    }
+    dev->SetDepthStencilSurface(nullptr);
+    SetPassState(dev);
+    const double seconds = WaterSeconds();
+    std::fill(std::begin(m_draws), std::end(m_draws), 0u);
+    m_draws[static_cast<int>(waterClass)] = 1;
+    const WaterPreset* preset = PresetAt(waterClass, in.camPos);
+    m_regionPresets = 1u << std::min(static_cast<int>(preset - data.Presets().data()), kMaxRegionPresets);
+    m_wavesSimulated = PrepareWaves(dev) && SimulateWaves(dev, seconds);
+    m_lastSeconds = seconds;
+    dev->SetRenderTarget(1, nullptr);
+    SetPassState(dev);
+    CopyLinearDepth(dev, depth.texture, m_sceneDepth);
+    const bool zoneFog = BuildUnderwaterFog();
+    DrawUnderwaterMedium(dev, m_saved.colour[0], *preset, waterClass, zoneFog);
+    RestoreTargets(dev);
+    m_wavesSimulated = false;
+    return true;
+}
+
+void WaterRenderer::DrawUnderwaterMedium(IDirect3DDevice9* dev, IDirect3DSurface9* target, const WaterPreset& preset,
+                                         WaterClass waterClass, bool zoneFog)
+{
+    const D3DVIEWPORT9& vp = m_in.viewport;
+    const RECT world = ViewportRect(vp);
+    dev->SetRenderTarget(0, target);
+    dev->SetViewport(&vp);
+    dev->SetScissorRect(&world);
+    dev->SetRenderState(D3DRS_SCISSORTESTENABLE, TRUE);
+    dev->SetRenderState(D3DRS_COLORWRITEENABLE, kColourWriteRgb);
+    dev->SetRenderState(D3DRS_STENCILENABLE, FALSE);
+    dev->SetPixelShader(m_underwater);
+    dev->SetPixelShaderConstantF(0, &m_common[0][0], kCommonConstants);
+    BindPointSampler(dev, kSceneColourStage, m_sceneColour, D3DTADDRESS_MIRROR);
+    BindPointSampler(dev, kSceneDepthStage, m_sceneDepth, D3DTADDRESS_MIRROR);
+    BindClassTextures(dev, preset);
+    ShadingConstants constants;
+    FillClassConstants(constants, preset, waterClass, WaterSeconds());
+    constants.reflectionFog = m_reflectionFog;
+    constants.glintShadow.z = zoneFog ? 1.0f : std::max(m_cfg.underwaterBrightness, 0.0f) * kLiquidMaterialLight;
+    constants.glintShadow.w = std::max(m_in.liquidDepthBelow, 0.0f);
+    constants.rippleFade.w = std::max(m_cfg.underwaterSun, 0.0f) * kLiquidMaterialSun;
+    dev->SetPixelShaderConstantF(kShadingFirstConstant, &constants.light.x, sizeof(constants) / sizeof(Float4));
+    DrawFullscreenTriangle(dev);
+}
+
 void WaterRenderer::BindClassTextures(IDirect3DDevice9* dev, const WaterPreset& preset)
 {
     for (int k = 0; k < kWaterPresetTiles; ++k)
@@ -1339,9 +1854,10 @@ void WaterRenderer::BindClassTextures(IDirect3DDevice9* dev, const WaterPreset& 
         BindSampler(dev, kFirstFoamStateStage + k, foam ? foam : m_flat, D3DTADDRESS_WRAP, D3DTEXF_LINEAR,
                     D3DTEXF_NONE);
     }
-    const FoamMaskTexture* wave = WaveFoamMasks(preset);
+    const FoamMaskTexture* wave = PackedMasks(preset);
     IDirect3DTexture9* shore = MaskTexture(preset.masks[kShoreFoamSlot]);
     IDirect3DTexture9* depth = MaskTexture(preset.masks[kDepthFoamSlot]);
+    BindSampler(dev, kFlowStage, FlowDrawn() ? m_flow : m_flat, D3DTADDRESS_CLAMP, D3DTEXF_LINEAR, D3DTEXF_NONE);
     BindSampler(dev, kWaveFoamMaskStage, wave ? wave->texture : m_flat, D3DTADDRESS_WRAP, D3DTEXF_LINEAR,
                 D3DTEXF_LINEAR);
     BindSampler(dev, kShoreFoamMaskStage, shore ? shore : m_flat, D3DTADDRESS_WRAP, D3DTEXF_LINEAR, D3DTEXF_LINEAR);
@@ -1366,6 +1882,7 @@ void WaterRenderer::ShadeClasses(IDirect3DDevice9* dev, IDirect3DSurface9* targe
     dev->SetRenderState(D3DRS_STENCILZFAIL, D3DSTENCILOP_KEEP);
     dev->SetRenderState(D3DRS_STENCILMASK, kStencilAllBits);
     dev->SetRenderState(D3DRS_STENCILWRITEMASK, 0);
+    TagRegions(dev);
     m_shadingVariant = g_forcedShadingVariant >= 0 && g_forcedShadingVariant < kWaterQualityLevels
                            ? g_forcedShadingVariant
                            : ShadingVariant(m_cfg);
@@ -1377,25 +1894,74 @@ void WaterRenderer::ShadeClasses(IDirect3DDevice9* dev, IDirect3DSurface9* targe
     BindSampler(dev, kRippleStage, m_ripplesShaded ? m_ripples.Map() : m_flat, D3DTADDRESS_CLAMP, D3DTEXF_LINEAR,
                 D3DTEXF_NONE);
     const WaterData& data = GlobalWaterData();
-    static_assert(sizeof(ShadingConstants) % sizeof(Float4) == 0, "water constants are whole registers");
-    static_assert(kShadingFirstConstant + sizeof(ShadingConstants) / sizeof(Float4) <= kWaterPixelConstants,
-                  "the water state block restores every constant the shading pass sets");
     for (int index = 1; index < kWaterClassCount; ++index)
     {
         const WaterClass waterClass = static_cast<WaterClass>(index);
         const WaterPreset* preset = m_draws[index] ? data.Preset(waterClass) : nullptr;
         if (!preset)
             continue;
-        ShadingConstants constants;
-        FillClassConstants(constants, *preset, waterClass, seconds);
-        dev->SetPixelShaderConstantF(kShadingFirstConstant, &constants.light.x,
-                                     sizeof(constants) / sizeof(Float4));
-        BindClassTextures(dev, *preset);
         dev->SetRenderState(D3DRS_STENCILREF, static_cast<DWORD>(index));
-        DrawFullscreenTriangle(dev);
-        ++m_shadedClasses;
-        m_shadedClassMask |= 1u << index;
+        ShadeTagged(dev, *preset, waterClass, kNoRegion, seconds);
     }
+    dev->SetRenderState(D3DRS_STENCILMASK, kStencilRegionBits);
+    for (int region = 0; region < kMaxRegionPresets; ++region)
+    {
+        if (!(m_regionPresets & (1u << region)))
+            continue;
+        const WaterPreset& preset = data.Presets()[static_cast<size_t>(region)];
+        dev->SetRenderState(D3DRS_STENCILREF, RegionStencil(region));
+        ShadeTagged(dev, preset, ClassOfRegionalLiquid(preset.foreverLiquidId), region, seconds);
+    }
+    m_summaryRegions |= m_regionPresets;
+}
+
+void WaterRenderer::ShadeTagged(IDirect3DDevice9* dev, const WaterPreset& preset, WaterClass waterClass, int region,
+                                double seconds)
+{
+    static_assert(sizeof(ShadingConstants) % sizeof(Float4) == 0, "water constants are whole registers");
+    static_assert(kShadingFirstConstant + sizeof(ShadingConstants) / sizeof(Float4) <= kWaterPixelConstants,
+                  "the water state block restores every constant the shading pass sets");
+    ShadingConstants constants;
+    FillClassConstants(constants, preset, waterClass, seconds);
+    if (region != kNoRegion)
+        constants.waveControl.z = kRegionDebugBase + static_cast<float>(region);
+    dev->SetPixelShaderConstantF(kShadingFirstConstant, &constants.light.x, sizeof(constants) / sizeof(Float4));
+    BindClassTextures(dev, preset);
+    DrawFullscreenTriangle(dev);
+    ++m_shadedClasses;
+    m_shadedClassMask |= 1u << static_cast<int>(waterClass);
+}
+
+void WaterRenderer::TagRegions(IDirect3DDevice9* dev)
+{
+    if (!m_regionPresets)
+        return;
+    dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0);
+    dev->SetRenderState(D3DRS_STENCILPASS, D3DSTENCILOP_REPLACE);
+    dev->SetRenderState(D3DRS_STENCILMASK, kStencilClassBits);
+    dev->SetRenderState(D3DRS_STENCILWRITEMASK, kStencilRegionBits);
+    dev->SetPixelShader(m_regionTag);
+    dev->SetPixelShaderConstantF(0, &m_common[0][0], kCommonConstants);
+    BindPointSampler(dev, kRegionMapStage, m_regionMap, D3DTADDRESS_CLAMP);
+    BindPointSampler(dev, kTaggedWaterDepthStage, m_waterDepth, D3DTADDRESS_CLAMP);
+    for (int region = 0; region < kMaxRegionPresets; ++region)
+    {
+        if (!(m_regionPresets & (1u << region)))
+            continue;
+        const Float4 constants[kRegionConstants] = {DepthDecode(), {static_cast<float>(region + 1), 0.0f, 0.0f, 0.0f}};
+        dev->SetPixelShaderConstantF(kShadingFirstConstant, &constants[0].x, kRegionConstants);
+        for (WaterClass waterClass : {WaterClass::Lake, WaterClass::River})
+        {
+            if (!m_draws[static_cast<int>(waterClass)])
+                continue;
+            dev->SetRenderState(D3DRS_STENCILREF, RegionStencil(region) | static_cast<DWORD>(waterClass));
+            DrawFullscreenTriangle(dev);
+        }
+    }
+    dev->SetRenderState(D3DRS_COLORWRITEENABLE, kColourWriteRgb);
+    dev->SetRenderState(D3DRS_STENCILPASS, D3DSTENCILOP_KEEP);
+    dev->SetRenderState(D3DRS_STENCILMASK, kStencilAllBits);
+    dev->SetRenderState(D3DRS_STENCILWRITEMASK, 0);
 }
 
 bool WaterRenderer::End(IDirect3DDevice9* dev, const SceneDepth& depth)
@@ -1443,6 +2009,9 @@ void WaterRenderer::LogSummaryWhenDue(IDirect3DDevice9* dev)
     m_summaryStart = now;
     char gpu[kSummaryTextSize] = {};
     DescribeGpuTime(m_gpuTimer, dev, gpu, sizeof(gpu));
+    char groundDepth[kSummaryTextSize] = {};
+    if (WantsGroundDepth())
+        DescribeGpuTime(m_groundDepthTimer, dev, groundDepth, sizeof(groundDepth));
     char classes[kSummaryTextSize] = {};
     for (int index = 1; index < kWaterClassCount; ++index)
         if (m_summaryClasses & (1u << index))
@@ -1461,9 +2030,22 @@ void WaterRenderer::LogSummaryWhenDue(IDirect3DDevice9* dev)
                       m_summaryDroppedSteps);
     else if (m_cfg.waterRipples > 0.0f)
         std::snprintf(ripples, sizeof(ripples), "idle, up to %u contacts", m_summaryContacts);
-    VF_LOG_INFO("%s, classes %s, waves %s, ripples %s", gpu[0] ? gpu : "water gpu timing unavailable",
-                classes[0] ? classes : "none", waves, ripples);
+    char types[kSummaryTextSize] = "";
+    const std::vector<WaterPreset>& presets = GlobalWaterData().Presets();
+    for (size_t region = 0; region < presets.size() && region < kMaxRegionPresets; ++region)
+        if (m_summaryRegions & (1u << region))
+        {
+            const size_t used = std::strlen(types);
+            std::snprintf(types + used, sizeof(types) - used, "%s%u", used ? "+" : "",
+                          presets[region].foreverLiquidId);
+        }
+    VF_LOG_INFO("%s, classes %s, regional types %s, waves %s, ripples %s",
+                gpu[0] ? gpu : "water gpu timing unavailable", classes[0] ? classes : "none",
+                types[0] ? types : "none", waves, ripples);
+    if (groundDepth[0])
+        VF_LOG_INFO("  %s", groundDepth);
     m_summaryClasses = 0;
+    m_summaryRegions = 0;
     m_summaryWaveResolution = 0;
     m_summaryWaveTiles = 0;
     m_summaryRippleTexels = 0;
@@ -1486,6 +2068,9 @@ bool WaterRenderer::ShadeTaggedWater(IDirect3DDevice9* dev, const SceneDepth& de
         return false;
     }
     const double seconds = WaterSeconds();
+    EnsureRegionMap(dev);
+    m_regionPresets = RegionPresetsInView();
+    EnsureMasks(dev);
     const bool wavesPrepared = PrepareWaves(dev);
     BuildReflectionFog();
     CaptureClientState();
@@ -1504,13 +2089,14 @@ bool WaterRenderer::ShadeTaggedWater(IDirect3DDevice9* dev, const SceneDepth& de
     m_ripplesShaded = SimulateRipples(dev, seconds);
     FillRippleConstants(seconds);
     SetPassState(dev);
-    CopyLinearDepth(dev, depth.texture, m_waterDepth);
+    CopyWaterDepth(dev, depth.texture);
     ShadeClasses(dev, m_saved.colour[0], depth.bound, seconds);
     RestoreTargets(dev);
     m_lastSeconds = seconds;
     LogWaveState();
     if (m_shadedClasses == 0)
         return Skip("no water preset for the drawn classes");
+    m_framesSinceShaded = 0;
     if (!m_loggedFirstShade)
     {
         m_loggedFirstShade = true;

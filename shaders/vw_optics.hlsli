@@ -1,5 +1,7 @@
 static const float kWaterF0 = 0.02;
+static const float kInversePi = 0.31830989;
 static const float kInverseFourPi = 0.0795775;
+static const float kSunScatterFadePerYard = 0.005;
 static const float kFoamRoughness = 0.8;
 static const float kRoughnessExponent = 0.25;
 static const float kMinRoughnessMoment = 1e-8;
@@ -14,6 +16,9 @@ static const float kMinCosine = 1e-5;
 static const float kMinPhaseDenominator = 1e-6;
 static const float kMinSunAlpha = 1e-3;
 static const float kSunDiscAlpha = 0.02;
+static const float kGlintShoulder = 0.8;
+static const float kMinGlintPeak = 1e-6;
+static const float kMinAcrossLength = 1e-4;
 static const float kMinVisibilityDenominator = 1e-5;
 
 struct Refraction
@@ -23,6 +28,11 @@ struct Refraction
     float pathDepth;
 };
 
+float3 HueKeepingLimit(float3 colour)
+{
+    return colour / max(1, max(colour.r, max(colour.g, colour.b)));
+}
+
 float FresnelSchlick(float cosine)
 {
     return kWaterF0 + (1 - kWaterF0) * pow(1 - saturate(cosine), 5);
@@ -31,6 +41,12 @@ float FresnelSchlick(float cosine)
 float PerceptualRoughness(float parameter, float variance)
 {
     return saturate(pow(max(parameter * abs(parameter) + variance, kMinRoughnessMoment), kRoughnessExponent));
+}
+
+float EnvironmentRoughness(float foamCoverage, float variance)
+{
+    float waves = pow(max(variance, kMinRoughnessMoment), kRoughnessExponent);
+    return saturate(waves + lerp(EnvironmentRoughnessParameter(), kFoamRoughness, foamCoverage));
 }
 
 float EnvironmentBrdf(float roughness, float NoV)
@@ -60,20 +76,20 @@ float3 Transmittance(float pathDepth)
     return exp(-AbsorptionPerYard() * pathDepth);
 }
 
-float3 InScattering(float3 V, float NoV, float crestTilt, float oxygen, float3 transmittance)
+float3 InScattering(float3 V, float NoV, float crestTilt, float oxygen, float viewZ, float3 transmittance)
 {
     float g = ScatteringAnisotropy();
     float cosTheta = -dot(V, ToLight());
     float phase = (1 - g * g) / pow(max(1 + g * g - 2 * g * cosTheta, kMinPhaseDenominator), 1.5);
     float4 intensity = cScatteringIntensities;
-    float viewPart = NoV * NoV * intensity.x + intensity.y * crestTilt;
-    float sunPart = SunTransmission() * intensity.z;
-    float oxygenPart = saturate(ToLight().z) * oxygen * intensity.w;
-    float normaliser = 1 / max(1, sunPart + viewPart + oxygenPart);
+    float forward = crestTilt * (NoV * NoV * intensity.x + intensity.y);
+    float foamed = saturate(ToLight().z) * oxygen * intensity.w * kInversePi;
+    float normaliser = 1 / max(1, intensity.z + foamed + forward);
+    float3 sun = SunVisibility() * SunTransmission() * kPi * SunColour();
+    float3 direct = (forward * phase * kInverseFourPi + foamed) * normaliser * sun;
+    float3 surrounding = exp(-kSunScatterFadePerYard * viewZ) * kInverseFourPi * sun + SkyScatter();
     float3 colour = lerp(TroughScatteringColour(), CrestScatteringColour(), kCrestColourBlend);
-    float3 anisotropic = phase * SunVisibility() * SunColour() * viewPart * normaliser;
-    float3 isotropic = (oxygenPart * normaliser + sunPart) * IsotropicLight();
-    return (1 - transmittance) * kInverseFourPi * (isotropic + anisotropic) * colour;
+    return (1 - transmittance) * (direct + intensity.z * surrounding) * colour;
 }
 
 float WrappedFoamDiffuse(float NoL, float3 L)
@@ -88,7 +104,14 @@ float3 FoamLight(float3 N, float foamState)
     float state = saturate(foamState * kFoamStateGain);
     float crest = saturate(state * state * (3 - 2 * state) * L.z);
     float diffuse = lerp(WrappedFoamDiffuse(NoL, L), pow(NoL, kFoamCrestSharpness), crest) * SunVisibility();
-    return lerp(Ambient(), SunColour(), diffuse);
+    return GammaToLinear(saturate(cClientAmbientEncoded.rgb + cClientSunEncoded.rgb * diffuse));
+}
+
+float3 AcrossTheView(float3 N, float3 V)
+{
+    float3 across = cross(float3(0, 0, 1), V);
+    across = length(across) > kMinAcrossLength ? across : float3(1, 0, 0);
+    return normalize(across - N * dot(across, N));
 }
 
 float SunGlint(float roughness, float3 N, float3 V, float3 L)
@@ -98,12 +121,23 @@ float SunGlint(float roughness, float3 N, float3 V, float3 L)
     float NoL = saturate(dot(N, L));
     float NoV = max(dot(N, V), kMinCosine);
     float alpha = max(roughness * roughness, kMinSunAlpha);
-    float widened = saturate(alpha + kSunDiscAlpha);
-    float widened2 = widened * widened;
-    float lobe = NoH * NoH * (widened2 - 1) + 1;
-    float energy = alpha / widened;
-    float distribution = widened2 / (kPi * lobe * lobe) * energy * energy;
+    float alongAlpha = saturate(alpha + kSunDiscAlpha);
+    float discAlpha = alongAlpha;
+    float acrossAlpha = saturate(alpha + GlintDiscAlpha());
+    float3 across = AcrossTheView(N, V);
+    float3 along = cross(N, across);
+    float hAcross = dot(H, across) / acrossAlpha;
+    float hAlong = dot(H, along) / alongAlpha;
+    float lobe = hAcross * hAcross + hAlong * hAlong + NoH * NoH;
+    float distribution = alpha * alpha / (kPi * discAlpha * acrossAlpha * alongAlpha * alongAlpha * lobe * lobe);
     float visibility = 0.5 / max(NoL * (NoV * (1 - alpha) + alpha) + NoV * (NoL * (1 - alpha) + alpha),
                                  kMinVisibilityDenominator);
     return distribution * visibility * FresnelSchlick(dot(V, H)) * NoL;
+}
+
+float3 SoftGlint(float3 glint)
+{
+    float peak = max(glint.r, max(glint.g, glint.b));
+    float softened = kGlintShoulder * (1 - exp(-peak / kGlintShoulder));
+    return glint * (peak > kMinGlintPeak ? softened / peak : 0);
 }

@@ -33,6 +33,7 @@ struct FrameInputs
     float farClip;
     float clientGlowAmount;
     bool inLiquid;
+    float liquidDepthBelow;
     int mapId;
     LightParamsSelection lightParams;
     LocalLightInputs localLights;
@@ -65,6 +66,8 @@ constexpr uintptr_t kOpaqueM2PassSite = 0x004F911D;
 constexpr uintptr_t kOpaqueM2PassTarget = 0x00823CB0;
 constexpr uintptr_t kLiquidSurfaceSite = 0x004F9170;
 constexpr uintptr_t kLiquidSurfaceTarget = 0x0077F020;
+constexpr uintptr_t kUnderwaterWeatherSite = 0x004F91AB;
+constexpr uintptr_t kWeatherDrawTarget = 0x0077F030;
 constexpr uintptr_t kWorldTextDrawSite = 0x007E5818;
 constexpr uintptr_t kWorldTextDrawTarget = 0x006BCE40;
 constexpr uintptr_t kScreenEffectsSite = 0x004F9281;
@@ -122,6 +125,7 @@ void ChooseCurrentMap();
 void ChooseCameraFocus();
 int CurrentMapId();
 bool ReadCameraPosition(float* position);
+bool ReadCameraFocus(float* position);
 void* GameD3DDevice();
 bool CameraInLiquid();
 
@@ -132,7 +136,7 @@ bool GradingPlacementMatches();
 int ForeverLookGuardRanges(CodeRange* out, int capacity);
 bool FindGlowCompositePasses(const ScreenEffects& effects, GlowCompositePasses& out);
 bool ReadGlowByte(uintptr_t pass, uint8_t& value);
-bool WriteGlowByte(uintptr_t pass, uint8_t value);
+bool DropUnderwaterBlur(uintptr_t pass);
 bool ReadClassicLightInputs(ClassicLightInputs& out);
 
 constexpr int kDayNightFogGroupCount = 2;
@@ -164,6 +168,8 @@ struct M2ModelPlacement
     uintptr_t model = 0;
     float world[3] = {};
     float cameraDistanceSquared = 0.0f;
+    float centre[3] = {};
+    float radius = 0.0f;
 };
 
 bool M2ModelPlacementLayoutMatches();
@@ -171,4 +177,5 @@ bool ReadM2BatchModelPlacement(const void* batch, M2ModelPlacement& placement);
 void DescribeGlarePassEntry(char* text, size_t size);
 bool TransparentLiquidsQueued(const void* liquidRenderer);
 WaterClass ClassifyWaterSettings(const void* liquidSettings);
+WaterClass ClassifyCameraLiquid();
 }

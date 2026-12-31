@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ps_halo_shadow.h"
+
 namespace celestial_shadow
 {
 constexpr double kStart = 100.0;
@@ -86,6 +88,26 @@ void CheckTheSmoothedShareOfTheSightLine()
     Check(std::fabs(fadingOut - (1.0f - std::exp(-1.0f))) < 1e-3f && occlusion.Shadow().hidden == 0.0f &&
               occlusion.Shadow().occluderDistance == kRidgeDistance,
           "a light going behind a ridge fades out, and a sight line the client could not trace leaves it unhidden");
+}
+
+void CheckTheScreenShadowFollowsSlowly()
+{
+    constexpr double kFrame = 1.0 / 60.0;
+    ScreenShadowHistory history;
+    const float first = history.ObservationWeight(kStart, true, kMap, true);
+    history.Drawn(kStart, true, kMap);
+    const float onScreen = history.ObservationWeight(kStart + kFrame, true, kMap, true);
+    const float offScreen = history.ObservationWeight(kStart + kFrame, true, kMap, false);
+    Check(first == 1.0f && onScreen > 0.0f && onScreen < 0.05f && offScreen > 0.0f && offScreen < 0.01f,
+          "leaves crossing the moon change its halo's shadow by less than a twentieth per frame at 60 FPS, and the "
+          "moon leaving the screen lets the shadow go more slowly still");
+    Check(history.ObservationWeight(kStart + kFrame, false, kMap, true) == 1.0f &&
+              history.ObservationWeight(kStart + kFrame, true, kOtherMap, true) == 1.0f &&
+              history.ObservationWeight(kStart + 2.0 * kScreenShadowMaxGapSeconds, true, kMap, true) == 1.0f &&
+              history.ObservationWeight(kStart - 1.0, true, kMap, true) == 1.0f,
+          "the other light, another map, a long pause or a clock jump takes the new screen shadow at once");
+    history.Forget();
+    Check(!history.Continues(kStart + kFrame, true, kMap), "a released screen shadow starts anew");
 }
 
 void FillHaloConstants(float constants[march_layers::kConstantRegisters][4], const float toLightInView[3],
@@ -225,6 +247,48 @@ void CheckHaloOfAHiddenLight(IDirect3DDevice9* device, const BYTE* code, const c
               WorstDifference(behindOpen, behindHidden, false) <= kMaxDifference,
           label);
 
+    device->SetRenderTarget(0, resources.previousTarget);
+    device->SetDepthStencilSurface(resources.previousDepth);
+    resources.previousState->Apply();
+}
+
+void CheckTheScreenShadowPass(IDirect3DDevice9* device)
+{
+    march_layers::Resources resources;
+    IDirect3DPixelShader9* shader = nullptr;
+    const bool ready =
+        march_layers::CreateResources(device, resources) &&
+        SUCCEEDED(device->CreatePixelShader(reinterpret_cast<const DWORD*>(g_ps_halo_shadow), &shader));
+    Check(ready, "screen halo shadow targets and shader created");
+    if (!ready)
+    {
+        if (shader)
+            shader->Release();
+        return;
+    }
+    march_layers::BindResources(device, resources);
+    device->SetTexture(1, nullptr);
+    const auto shadowOf = [&](float x, float y, float weight) {
+        float constants[march_layers::kConstantRegisters][4];
+        march_layers::FillConstants(constants, false, 0.0f);
+        constants[9][0] = x;
+        constants[9][1] = y;
+        constants[9][2] = weight;
+        HaloRender render;
+        render.rendered = march_layers::RenderMarch(device, resources, shader, constants, render.pixels);
+        return render;
+    };
+    const float middle = march_layers::kSize * 0.5f;
+    const HaloRender sky = shadowOf(middle, 0.5f, 1.0f);
+    const HaloRender surface = shadowOf(middle, kFirstSurfaceRow + 1.5f, 1.0f);
+    const HaloRender soon = shadowOf(middle, kFirstSurfaceRow + 1.5f, 0.25f);
+    const HaloRender offScreen = shadowOf(-1.0e6f, -1.0e6f, 1.0f);
+    shader->Release();
+    Check(sky.rendered && surface.rendered && soon.rendered && offScreen.rendered && sky.At(0, 0)[0] == 0.0f &&
+              std::fabs(surface.At(0, 0)[0] - 1.0f) < 1e-3f && surface.At(0, 0)[1] > 0.0f &&
+              std::fabs(soon.At(0, 0)[0] - 0.25f) < 1e-3f && offScreen.At(0, 0)[0] == 0.0f,
+          "the screen shadow is 0 for a light in the open sky or off screen, 1 behind a surface with its distance, and "
+          "one observation moves it by its weight");
     device->SetRenderTarget(0, resources.previousTarget);
     device->SetDepthStencilSurface(resources.previousDepth);
     resources.previousState->Apply();

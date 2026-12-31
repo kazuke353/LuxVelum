@@ -1,6 +1,6 @@
 float4 cLight : register(c9);
 float4 cSunColour : register(c10);
-float4 cAmbient : register(c11);
+float4 cClientAmbientEncoded : register(c11);
 float4 cIsotropicLight : register(c12);
 float4 cSkyTop : register(c13);
 float4 cSkyMiddle : register(c14);
@@ -30,6 +30,13 @@ float4 cRippleWindow : register(c65);
 float4 cRippleShape : register(c66);
 float4 cRippleFade : register(c67);
 float4 cGlintShadow : register(c68);
+float4 cGlintColour : register(c69);
+float4 cRapidsTintLow : register(c70);
+float4 cRapidsTintHigh : register(c71);
+float4 cFlowWindow : register(c72);
+float4 cRapidsFoam : register(c73);
+float4 cClientSunEncoded : register(c74);
+float4 cSkyScatter : register(c75);
 
 sampler2D sSceneColour : register(s0);
 sampler2D sSceneDepth : register(s1);
@@ -44,6 +51,7 @@ sampler2D sFoamState2 : register(s9);
 sampler2D sFoamState3 : register(s10);
 sampler2D sWaveFoamMasks : register(s11);
 sampler2D sRipples : register(s12);
+sampler2D sFlow : register(s13);
 sampler2D sShoreFoamMask : register(s14);
 sampler2D sDepthFoamMask : register(s15);
 
@@ -68,14 +76,24 @@ float3 SunColour()
     return cSunColour.rgb;
 }
 
+float3 GlintColour()
+{
+    return cGlintColour.rgb;
+}
+
+float GlintDiscAlpha()
+{
+    return cGlintColour.w;
+}
+
 float SunTransmission()
 {
     return cSunColour.w;
 }
 
-float3 Ambient()
+float3 SkyScatter()
 {
-    return cAmbient.rgb;
+    return cSkyScatter.rgb;
 }
 
 float3 IsotropicLight()
@@ -193,6 +211,16 @@ float MaskPresent(int slot)
     return cMaskTints[slot * 2].w;
 }
 
+float GroundDepthKept()
+{
+    return cDepthDecode.w;
+}
+
+float MaskHoldsColours(int slot)
+{
+    return cMaskTints[slot * 2 + 1].w;
+}
+
 bool ReflectionFogActive()
 {
     return cReflectionFogRange.w > 0.5;
@@ -256,4 +284,34 @@ float RippleInverseFadeWidth()
 float RippleTexelYards()
 {
     return cRippleFade.z;
+}
+
+float2 FlowWindowFirstTile()
+{
+    return cFlowWindow.xy;
+}
+
+float FlowStrength()
+{
+    return cFlowWindow.z;
+}
+
+float FlowPhase()
+{
+    return cFlowWindow.w;
+}
+
+float RapidsFoamIntensity()
+{
+    return cRapidsFoam.x;
+}
+
+float RapidsFoamScale()
+{
+    return cRapidsFoam.y;
+}
+
+float2 RapidsFoamScroll()
+{
+    return cRapidsFoam.zw;
 }

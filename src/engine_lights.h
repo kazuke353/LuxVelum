@@ -6,6 +6,7 @@ constexpr uint32_t kMaxLocalPointLights = 8;
 constexpr uint32_t kLocalLightCandidatePool = 24;
 constexpr uint32_t kLocalLightCapturePool = 2 * kLocalLightCandidatePool;
 constexpr float kLocalPointLightContributionCutoff = 1.0f / 256.0f;
+constexpr float kMaxLocalPointLightPeak = 8.0f;
 constexpr float kMaxLocalPointLightRadius = 200.0f;
 constexpr float kLocalLightGamma = 2.2f;
 constexpr float kTwinPointLightYards = 2.5f;

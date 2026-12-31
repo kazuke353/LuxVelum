@@ -35,6 +35,11 @@ float2 RayTexelSize()
     return cRaySource.zw;
 }
 
+bool KeepsTheCharacterApart()
+{
+    return cRaySource.x > 0.5;
+}
+
 struct RayMask
 {
     float4 rays : COLOR0;
@@ -64,6 +69,18 @@ float3 BrightSky(float3 scene, float skyShare)
     return scene * skyShare * saturate((luminance - LuminanceThreshold()) * kThresholdRampSlope);
 }
 
+float ShareSeenPastTheCharacter(float2 skyShare)
+{
+    return KeepsTheCharacterApart() ? 1 - (skyShare.y - skyShare.x) : 1;
+}
+
+float3 BrightSkySeenPastTheCharacter(float3 scene, float skyShare, float seen)
+{
+    if (seen <= 0)
+        return 0;
+    return BrightSky(scene / seen, skyShare / seen) * seen;
+}
+
 RayMask main(float2 rayTexel : VPOS)
 {
     float2 fullPixelsPerRayTexel = ViewportSize() * RayTexelSize();
@@ -74,6 +91,7 @@ RayMask main(float2 rayTexel : VPOS)
     float sunFalloff = pow(saturate(dot(viewDirection, DirectionToSunView())), AngularFalloffExponent());
     float3 brightSky = 0;
     float2 openSky = 0;
+    float seenPastTheCharacter = 0;
     [unroll] for (int y = 0; y < kSourceTexelsPerRayTexel; y++)
     {
         [unroll] for (int x = 0; x < kSourceTexelsPerRayTexel; x++)
@@ -83,13 +101,15 @@ RayMask main(float2 rayTexel : VPOS)
             float3 scene = tex2Dlod(sRaySource, float4(sourceUv, 0, 0)).rgb;
             float2 firstPixel = footprintOrigin + (sourceTexel * kDepthTapsPerSourceTexel + 0.5) * pixelsPerDepthTap;
             float2 skyShare = SkyShareWithAndWithoutTheCharacter(firstPixel, pixelsPerDepthTap);
-            brightSky += BrightSky(scene, skyShare.x);
+            float seen = ShareSeenPastTheCharacter(skyShare);
+            brightSky += BrightSkySeenPastTheCharacter(scene, skyShare.x, seen);
             openSky += skyShare;
+            seenPastTheCharacter += seen;
         }
     }
     float sourceTexels = kSourceTexelsPerRayTexel * kSourceTexelsPerRayTexel;
     RayMask mask;
     mask.rays = float4(brightSky * sunFalloff / sourceTexels, openSky.x / sourceTexels);
-    mask.openWithoutTheCharacter = openSky.y / sourceTexels;
+    mask.openWithoutTheCharacter = float4(seenPastTheCharacter / sourceTexels, 0, 0, openSky.x / sourceTexels);
     return mask;
 }

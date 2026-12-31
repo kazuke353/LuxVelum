@@ -1,13 +1,23 @@
 #include "d3d9_wrap.h"
 
 #include "client_ripple_sprites.h"
+#include "engine.h"
+#include "forever_look.h"
+#include "grass_blade_survey.h"
+#include "grass_wind.h"
 #include "log.h"
+#include "luxvelum_switch.h"
 #include "msaa_depth.h"
 #include "overlay.h"
 #include "renderer.h"
+#include "vertex_shader_survey.h"
 #include "water_renderer.h"
 
 #include <cstdio>
+#include <cstring>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
 namespace
 {
@@ -136,6 +146,8 @@ public:
     bool ReadSceneDepth(const DepthTexel* texels, int count, float* values);
     bool Render(const FrameInputs& in, const Config& cfg, FogPass pass, const char** skip);
     bool RenderGodRaysAfterWorld(const char** skip);
+    bool TakeGodRaySourceBeforeTheCharacter(const char** skip);
+    void ForgetGodRaySourceBeforeTheCharacter() { m_renderer.ForgetGodRaySourceBeforeTheCharacter(); }
     bool ReadyToRender(const D3DVIEWPORT9& vp, const char** skip);
     const StockFogFit& LastStockFogFit() const { return m_renderer.LastStockFogFit(); }
     bool AdaptiveLightingHistory() const { return m_renderer.AdaptiveLightingHistory(); }
@@ -151,13 +163,18 @@ public:
     void UntagWater() { m_water.Untag(m_real); }
     WaterPassEnd EndWater();
     void AbortWater();
+    bool ShadeUnderwater(const FrameInputs& in, const WaterInputs& water, const Config& cfg, WaterClass waterClass,
+                         const char** skip);
     void ReleaseWater()
     {
         AbortWater();
         m_water.ReleaseDefaultPool();
     }
     const WaterRenderer& Water() const { return m_water; }
-    bool Grade(const D3DVIEWPORT9& world, const float* curve, float strength, const char** skip);
+    void StartWaterFrame() { m_water.StartFrame(); }
+    bool KeepWaterGroundDepth() { return FogActive() && m_water.KeepGroundDepth(m_real, Depth()); }
+    bool Grade(const D3DVIEWPORT9& world, const float* curve, const GradingPass& pass, const char** skip);
+    bool GradeBackBuffer(const float* curve, const GradingPass& pass, const char** skip);
     void ReleaseGrading() { m_grading.ReleaseDefaultPool(); }
     GradingStats Grading() const { return m_grading.Stats(); }
 
@@ -199,6 +216,8 @@ public:
     HRESULT STDMETHODCALLTYPE Reset(D3DPRESENT_PARAMETERS* pp) override;
     HRESULT STDMETHODCALLTYPE Present(const RECT* src, const RECT* dst, HWND wnd, const RGNDATA* dirty) override
     {
+        ForeverLookAtPresent(this);
+        StartGrassSurveyFrame(OnGlueScreens());
         DrawOverlay(m_real);
         return m_real->Present(src, dst, wnd, dirty);
     }
@@ -401,21 +420,30 @@ public:
     float STDMETHODCALLTYPE GetNPatchMode() override { return m_real->GetNPatchMode(); }
     HRESULT STDMETHODCALLTYPE DrawPrimitive(D3DPRIMITIVETYPE t, UINT start, UINT count) override
     {
+        if (m_grassBound)
+            NoteGrassDrawnWithoutIndices("DrawPrimitive");
         return m_real->DrawPrimitive(t, start, count);
     }
     HRESULT STDMETHODCALLTYPE DrawIndexedPrimitive(D3DPRIMITIVETYPE t, INT base, UINT minIndex, UINT vertices,
                                                    UINT start, UINT count) override
     {
+        FollowBoundGrassShader();
+        if (m_grassBound && m_grassSampled)
+            BindGrassWeights(GrassWeightTextureForDraw(m_real, t, base, start, count));
         return m_real->DrawIndexedPrimitive(t, base, minIndex, vertices, start, count);
     }
     HRESULT STDMETHODCALLTYPE DrawPrimitiveUP(D3DPRIMITIVETYPE t, UINT count, const void* data, UINT stride) override
     {
+        if (m_grassBound)
+            NoteGrassDrawnWithoutIndices("DrawPrimitiveUP");
         return m_real->DrawPrimitiveUP(t, count, data, stride);
     }
     HRESULT STDMETHODCALLTYPE DrawIndexedPrimitiveUP(D3DPRIMITIVETYPE t, UINT minIndex, UINT vertices, UINT count,
                                                      const void* indices, D3DFORMAT fmt, const void* data,
                                                      UINT stride) override
     {
+        if (m_grassBound)
+            NoteGrassDrawnWithoutIndices("DrawIndexedPrimitiveUP");
         return m_real->DrawIndexedPrimitiveUP(t, minIndex, vertices, count, indices, fmt, data, stride);
     }
     HRESULT STDMETHODCALLTYPE ProcessVertices(UINT src, UINT dst, UINT count, IDirect3DVertexBuffer9* buffer,
@@ -440,11 +468,26 @@ public:
     HRESULT STDMETHODCALLTYPE GetFVF(DWORD* fvf) override { return m_real->GetFVF(fvf); }
     HRESULT STDMETHODCALLTYPE CreateVertexShader(const DWORD* code, IDirect3DVertexShader9** out) override
     {
-        return m_real->CreateVertexShader(code, out);
+        const SwayingGrassShader* swaying = SwayingGrassShaderOf(code);
+        HRESULT hr = swaying ? m_real->CreateVertexShader(reinterpret_cast<const DWORD*>(swaying->tokens.data()), out)
+                             : E_FAIL;
+        const bool sways = SUCCEEDED(hr);
+        if (!sways)
+            hr = m_real->CreateVertexShader(code, out);
+        if (SUCCEEDED(hr))
+            SurveyCreatedVertexShader(reinterpret_cast<const uint32_t*>(code), out ? *out : nullptr);
+        if (sways && out && *out)
+            m_grassShaders[*out] = swaying->sampledWeights;
+        return hr;
     }
     HRESULT STDMETHODCALLTYPE SetVertexShader(IDirect3DVertexShader9* s) override
     {
-        return m_real->SetVertexShader(s);
+        SurveyBoundVertexShader(s);
+        const HRESULT hr = m_real->SetVertexShader(s);
+        const auto found = s ? m_grassShaders.find(s) : m_grassShaders.end();
+        const bool grass = found != m_grassShaders.end();
+        FollowGrassBinding(grass, grass && found->second);
+        return hr;
     }
     HRESULT STDMETHODCALLTYPE GetVertexShader(IDirect3DVertexShader9** out) override
     {
@@ -452,7 +495,12 @@ public:
     }
     HRESULT STDMETHODCALLTYPE SetVertexShaderConstantF(UINT r, const float* d, UINT n) override
     {
-        return m_real->SetVertexShaderConstantF(r, d, n);
+        SurveyVertexConstants(r, n);
+        KeepClientGrassBlock(r, d, n);
+        const HRESULT hr = m_real->SetVertexShaderConstantF(r, d, n);
+        if (m_grassBound && OverlapsGrassConstants(r, n))
+            WriteGrassWind();
+        return hr;
     }
     HRESULT STDMETHODCALLTYPE GetVertexShaderConstantF(UINT r, float* d, UINT n) override
     {
@@ -542,6 +590,96 @@ public:
 
 private:
     ~FogDevice();
+    const SwayingGrassShader* SwayingGrassShaderOf(const DWORD* code)
+    {
+        if (!code)
+            return nullptr;
+        if (!m_vertexTexturesChecked)
+        {
+            m_vertexTexturesChecked = true;
+            m_vertexTexturesUsable = VertexTexturesUsable(m_real, m_adapter, m_deviceType);
+            VF_LOG_INFO("grass: the device %s R32F vertex textures, so grass sways by %s",
+                        m_vertexTexturesUsable ? "reads" : "reads no",
+                        m_vertexTexturesUsable ? "each vertex's height in its blade" : "its texcoord v");
+        }
+        const uint32_t* tokens = reinterpret_cast<const uint32_t*>(code);
+        const uint32_t bytes = ShaderCodeBytes(tokens, kMaxSurveyedShaderTokens);
+        return SwayingGrassShaderFor(tokens, bytes, m_vertexTexturesUsable);
+    }
+    void KeepClientGrassBlock(UINT start, const float* data, UINT count)
+    {
+        if (!data)
+            return;
+        for (UINT i = 0; i < count; ++i)
+        {
+            const UINT reg = start + i;
+            if (reg >= kGrassConstantFirst && reg <= kGrassConstantLast)
+                std::memcpy(m_clientGrassBlock[reg - kGrassConstantFirst], data + 4 * i, 4 * sizeof(float));
+        }
+    }
+    void RestoreClientGrassBlock()
+    {
+        m_real->SetVertexShaderConstantF(kGrassConstantFirst, &m_clientGrassBlock[0][0], kGrassConstantCount);
+        if (m_grassWeights)
+            m_real->SetTexture(kGrassWeightSampler, nullptr);
+        m_grassWeights = nullptr;
+    }
+    void WriteGrassWind()
+    {
+        GrassWindFrame frame = {};
+        if (!engine::ReadCameraPosition(frame.camera))
+            return;
+        frame.focusValid = engine::ReadCameraFocus(frame.focus);
+        frame.seconds = static_cast<double>(GetTickCount64()) * kSecondsPerTick;
+        const Config& cfg = GlobalConfig().Get();
+        const bool on = !LuxvelumSwitchedOff();
+        const GrassWindTuning tuning = {on && cfg.grassWind, on && cfg.grassParting, cfg.grassWindStrength};
+        float rows[kGrassConstantCount][4];
+        GrassWindConstants(frame, tuning, rows);
+        m_real->SetVertexShaderConstantF(kGrassConstantFirst, &rows[0][0], kGrassConstantCount);
+    }
+    void PrepareGrassWeightSampler()
+    {
+        m_real->SetSamplerState(kGrassWeightSampler, D3DSAMP_MINFILTER, D3DTEXF_POINT);
+        m_real->SetSamplerState(kGrassWeightSampler, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+        m_real->SetSamplerState(kGrassWeightSampler, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+        m_real->SetSamplerState(kGrassWeightSampler, D3DSAMP_ADDRESSU, D3DTADDRESS_WRAP);
+        m_real->SetSamplerState(kGrassWeightSampler, D3DSAMP_ADDRESSV, D3DTADDRESS_WRAP);
+    }
+    void BindGrassWeights(IDirect3DTexture9* weights)
+    {
+        m_real->SetTexture(kGrassWeightSampler, weights);
+        m_grassWeights = weights;
+    }
+    void FollowGrassBinding(bool grass, bool sampled)
+    {
+        if (grass)
+        {
+            WriteGrassWind();
+            if (sampled && !(m_grassBound && m_grassSampled))
+                PrepareGrassWeightSampler();
+        }
+        else if (m_grassBound)
+            RestoreClientGrassBlock();
+        m_grassBound = grass;
+        m_grassSampled = grass && sampled;
+    }
+    void FollowBoundGrassShader()
+    {
+        IDirect3DVertexShader9* bound = nullptr;
+        m_real->GetVertexShader(&bound);
+        if (bound)
+            bound->Release();
+        const auto found = bound ? m_grassShaders.find(bound) : m_grassShaders.end();
+        const bool grass = found != m_grassShaders.end();
+        if (grass == m_grassBound)
+            return;
+        ++m_grassBindingsMissed;
+        if (m_grassBindingsMissed == 1 || m_grassBindingsMissed % kGrassMissReport == 0)
+            VF_LOG_INFO("grass: %u draws found the grass shader %s without SetVertexShader telling the wrapper",
+                        m_grassBindingsMissed, grass ? "bound" : "unbound");
+        FollowGrassBinding(grass, grass && found->second);
+    }
     void ReleaseDepth();
     bool BindFallbackDepth();
     HRESULT ResetUnchanged(D3DPRESENT_PARAMETERS* pp, const D3DPRESENT_PARAMETERS& requested);
@@ -583,6 +721,15 @@ private:
     Renderer m_renderer;
     WaterRenderer m_water;
     GradingRenderer m_grading;
+    std::unordered_map<IDirect3DVertexShader9*, bool> m_grassShaders;
+    bool m_grassBound = false;
+    bool m_grassSampled = false;
+    bool m_vertexTexturesChecked = false;
+    bool m_vertexTexturesUsable = false;
+    IDirect3DTexture9* m_grassWeights = nullptr;
+    static constexpr unsigned kGrassMissReport = 5000;
+    unsigned m_grassBindingsMissed = 0;
+    float m_clientGrassBlock[kGrassConstantCount][4] = {};
 };
 
 namespace
@@ -968,6 +1115,7 @@ FogDevice::~FogDevice()
     m_water.ReleaseAll();
     m_renderer.ReleaseAll();
     ReleaseDepth();
+    ReleaseGrassWeightTextures();
     m_real->Release();
     m_parent->Release();
 }
@@ -1207,6 +1355,14 @@ bool FogDevice::RenderGodRaysAfterWorld(const char** skip)
     return ok;
 }
 
+bool FogDevice::TakeGodRaySourceBeforeTheCharacter(const char** skip)
+{
+    const bool ok = FogActive() && m_renderer.TakeGodRaySourceBeforeTheCharacter(m_real, Depth());
+    if (skip)
+        *skip = FogActive() ? m_renderer.LastSkipReason() : "fog inactive";
+    return ok;
+}
+
 bool FogDevice::BeginWater(const FrameInputs& in, const WaterInputs& water, const Config& cfg, const char** skip)
 {
     AbortWater();
@@ -1230,17 +1386,79 @@ WaterPassEnd FogDevice::EndWater()
     return end;
 }
 
+bool FogDevice::ShadeUnderwater(const FrameInputs& in, const WaterInputs& water, const Config& cfg,
+                                WaterClass waterClass, const char** skip)
+{
+    AbortWater();
+    const bool shaded = FogActive() && m_water.ShadeUnderwater(m_real, Depth(), in, water, cfg, waterClass);
+    if (skip)
+        *skip = shaded ? "" : (FogActive() ? m_water.LastSkipReason() : "fog inactive");
+    return shaded;
+}
+
 void FogDevice::AbortWater()
 {
     OverrideDepthWrite(m_waterForcesDepthWrite, false);
     m_water.Abort(m_real);
 }
 
-bool FogDevice::Grade(const D3DVIEWPORT9& world, const float* curve, float strength, const char** skip)
+bool FogDevice::Grade(const D3DVIEWPORT9& world, const float* curve, const GradingPass& pass, const char** skip)
 {
-    const bool graded = m_grading.Grade(m_real, world, curve, strength);
+    const bool graded = m_grading.Grade(m_real, world, curve, pass);
     if (skip)
         *skip = graded ? "" : m_grading.LastSkipReason();
+    return graded;
+}
+
+struct BackBufferBinding
+{
+    IDirect3DSurface9* backBuffer = nullptr;
+    IDirect3DSurface9* target = nullptr;
+    D3DVIEWPORT9 viewport = {};
+    D3DSURFACE_DESC desc = {};
+};
+
+bool BindBackBuffer(IDirect3DDevice9* dev, BackBufferBinding& binding)
+{
+    if (FAILED(dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &binding.backBuffer)) || !binding.backBuffer ||
+        FAILED(binding.backBuffer->GetDesc(&binding.desc)))
+        return false;
+    dev->GetRenderTarget(0, &binding.target);
+    dev->GetViewport(&binding.viewport);
+    return binding.target == binding.backBuffer || SUCCEEDED(dev->SetRenderTarget(0, binding.backBuffer));
+}
+
+void UnbindBackBuffer(IDirect3DDevice9* dev, BackBufferBinding& binding)
+{
+    if (binding.target && binding.target != binding.backBuffer)
+        dev->SetRenderTarget(0, binding.target);
+    dev->SetViewport(&binding.viewport);
+    if (binding.target)
+        binding.target->Release();
+    if (binding.backBuffer)
+        binding.backBuffer->Release();
+}
+
+D3DVIEWPORT9 WholeSurface(const D3DSURFACE_DESC& desc)
+{
+    return {0, 0, desc.Width, desc.Height, 0.0f, 1.0f};
+}
+
+bool FogDevice::GradeBackBuffer(const float* curve, const GradingPass& pass, const char** skip)
+{
+    BackBufferBinding binding;
+    bool graded = false;
+    const bool bound = BindBackBuffer(m_real, binding);
+    if (bound)
+    {
+        const bool sceneOpen = SUCCEEDED(m_real->BeginScene());
+        graded = m_grading.Grade(m_real, WholeSurface(binding.desc), curve, pass);
+        if (sceneOpen)
+            m_real->EndScene();
+    }
+    UnbindBackBuffer(m_real, binding);
+    if (skip)
+        *skip = graded ? "" : (bound ? m_grading.LastSkipReason() : "the back buffer could not be bound");
     return graded;
 }
 
@@ -1355,6 +1573,37 @@ bool RenderGodRaysAfterWorld(FogDevice* device, const char** skipReason)
     return false;
 }
 
+bool TakeGodRaySourceBeforeTheCharacter(FogDevice* device, const char** skipReason)
+{
+    if (device)
+        return device->TakeGodRaySourceBeforeTheCharacter(skipReason);
+    if (skipReason)
+        *skipReason = "no fog device";
+    return false;
+}
+
+void ForgetGodRaySourceBeforeTheCharacter(FogDevice* device)
+{
+    if (device)
+        device->ForgetGodRaySourceBeforeTheCharacter();
+}
+
+void StartWaterFrame(FogDevice* device)
+{
+    if (device)
+        device->StartWaterFrame();
+}
+
+bool WaterWantsGroundDepth(FogDevice* device)
+{
+    return device && device->Water().WantsGroundDepth();
+}
+
+bool KeepWaterGroundDepth(FogDevice* device)
+{
+    return device && device->KeepWaterGroundDepth();
+}
+
 StockFogFit LastStockFogFit(FogDevice* device)
 {
     return device ? device->LastStockFogFit() : StockFogFit();
@@ -1403,6 +1652,16 @@ void UntagWaterDraw(FogDevice* device)
 {
     if (device)
         device->UntagWater();
+}
+
+bool ShadeUnderwaterMedium(FogDevice* device, const FrameInputs& in, const WaterInputs& water, const Config& cfg,
+                           WaterClass waterClass, const char** skipReason)
+{
+    if (device)
+        return device->ShadeUnderwater(in, water, cfg, waterClass, skipReason);
+    if (skipReason)
+        *skipReason = "no fog device";
+    return false;
 }
 
 WaterPassEnd EndWaterPass(FogDevice* device)
@@ -1462,11 +1721,20 @@ void ReadWaterRippleShading(FogDevice* device, WaterRippleShading& out)
     out = device ? device->Water().RippleShading() : WaterRippleShading();
 }
 
-bool GradeWorld(FogDevice* device, const D3DVIEWPORT9& world, const float* curve, float strength,
+bool GradeWorld(FogDevice* device, const D3DVIEWPORT9& world, const float* curve, const GradingPass& pass,
                 const char** skipReason)
 {
     if (device)
-        return device->Grade(world, curve, strength, skipReason);
+        return device->Grade(world, curve, pass, skipReason);
+    if (skipReason)
+        *skipReason = "no fog device";
+    return false;
+}
+
+bool GradeBackBuffer(FogDevice* device, const float* curve, const GradingPass& pass, const char** skipReason)
+{
+    if (device)
+        return device->GradeBackBuffer(curve, pass, skipReason);
     if (skipReason)
         *skipReason = "no fog device";
     return false;

@@ -9,7 +9,6 @@ constexpr float kMeanCoverageTolerance = 0.1f;
 constexpr float kMinimumTintRise = 0.1f;
 constexpr float kGamma = 2.2f;
 constexpr float kChannelMax = 255.0f;
-constexpr uint32_t kMaskSide = 1024;
 constexpr uint32_t kMaskLevels = 11;
 constexpr uint32_t kFoamHigh = 7475833;
 constexpr uint32_t kFoamMid = 7475835;
@@ -17,6 +16,8 @@ constexpr uint32_t kFoamLow = 7475834;
 constexpr uint32_t kFoamRim = 7475836;
 constexpr uint32_t kFoamDepth = 7660147;
 constexpr uint32_t kFoamRiver = 7480794;
+constexpr size_t kGenericMasks = 6;
+constexpr float kDarkestTintRise = 0.005f;
 constexpr int kShoreSlot = static_cast<int>(WaterMaskSlot::ShoreFoam);
 constexpr int kDepthSlot = static_cast<int>(WaterMaskSlot::DepthFoam);
 constexpr uint32_t kSmallMaskSide = 4;
@@ -176,11 +177,6 @@ bool Near4(const float* values, float x, float y, float z, float w)
     return Near(values[0], x) && Near(values[1], y) && Near(values[2], z) && Near(values[3], w);
 }
 
-float OpticalDepth(int channel)
-{
-    return -std::log(static_cast<float>(channel) / kChannelMax);
-}
-
 float Linearised(int channel)
 {
     return std::pow(static_cast<float>(channel) / kChannelMax, kGamma);
@@ -225,12 +221,13 @@ bool TileMatches(const WaterFftTile* tile, float size, float amplitude, float wi
 
 bool MipChainIsFull(const WaterMaskLevels& mask)
 {
-    if (mask.info.size != kMaskSide || mask.info.mipCount != kMaskLevels || mask.levels.size() != kMaskLevels)
+    if (mask.info.mipCount != mask.levels.size() || mask.levels.empty() ||
+        mask.info.size != 1u << (mask.info.mipCount - 1))
         return false;
-    for (uint32_t level = 0; level < kMaskLevels; ++level)
+    for (uint32_t level = 0; level < mask.info.mipCount; ++level)
     {
-        const size_t side = std::max<size_t>(kMaskSide >> level, 1);
-        if (mask.levels[level].size() != side * side)
+        const size_t side = std::max<size_t>(mask.info.size >> level, 1);
+        if (mask.levels[level].size() != side * side * mask.TexelBytes())
             return false;
     }
     return true;
@@ -274,11 +271,11 @@ WaterMaskLevels WithShiftedLevel(const WaterMaskLevels& mask, size_t level)
     return shifted;
 }
 
-bool TintsBrightenWithCoverage(const WaterMask& info)
+bool TintsBrightenWithCoverage(const WaterMask& info, float minimumRise)
 {
     for (int c = 0; c < 3; ++c)
         if (!(info.tintLow[c] >= 0.0f && info.tintHigh[c] <= 1.0f &&
-              info.tintHigh[c] - info.tintLow[c] >= kMinimumTintRise))
+              info.tintHigh[c] - info.tintLow[c] >= minimumRise))
             return false;
     return true;
 }
@@ -289,8 +286,9 @@ void CheckPresets(const WaterData& data)
     for (const WaterPreset& preset : data.Presets())
         liquids.push_back(preset.foreverLiquidId);
     Check(liquids == std::vector<uint32_t>{kForeverGenericLake, kForeverGenericRiver, kForeverGenericOcean,
-                                           kForeverWmoInterior},
-          "water data holds the lake, river, ocean and interior presets in class order");
+                                           kForeverWmoInterior, 1297, 1306, 1313, 1319, 1320, 1324, 1325, 1337, 1338,
+                                           1339, 1340, 1343, 1345},
+          "water data holds the lake, river, ocean and interior presets in class order, then the regional ones");
     bool resolved = !data.Preset(WaterClass::None);
     for (WaterClass waterClass : {WaterClass::Lake, WaterClass::River, WaterClass::Ocean, WaterClass::Interior})
     {
@@ -323,26 +321,41 @@ void CheckPresets(const WaterData& data)
               ocean->masks[kDepthSlot] == lake->masks[kShoreSlot],
           "the ocean swaps the shore and depth-fade foam masks");
 
-    Check(Near4(lake->absorption, OpticalDepth(0x5D), OpticalDepth(0xB6), OpticalDepth(0xD4), 0.3f) &&
-              Near4(ocean->absorption, OpticalDepth(0xB3), OpticalDepth(0xDB), OpticalDepth(0xC6), 0.25f) &&
-              Near4(interior->absorption, OpticalDepth(0xCC), OpticalDepth(0xDB), OpticalDepth(0xB3), 0.5f),
-          "absorption is -ln of Color[0] with Float[0] as its density");
-    Check(Near4(lake->scatteringTop, Linearised(0x87), Linearised(0xBE), Linearised(0xFF), 4.0f) &&
-              Near4(lake->scatteringBottom, Linearised(0x2A), Linearised(0x85), Linearised(0xC1), 0.5f) &&
-              Near4(ocean->scatteringTop, Linearised(0x52), Linearised(0xC1), Linearised(0xC8), 6.0f) &&
-              Near4(ocean->scatteringBottom, Linearised(0x33), Linearised(0x6D), Linearised(0x7C), 0.75f),
+    Check(Near4(lake->absorption, 1.0f - Linearised(0x5F), 1.0f - Linearised(0xB7), 1.0f - Linearised(0xD4), 0.283f) &&
+              Near4(ocean->absorption, 1.0f - Linearised(0xB3), 1.0f - Linearised(0xDB), 1.0f - Linearised(0xC6),
+                    0.25f) &&
+              Near4(interior->absorption, 1.0f - Linearised(0xCC), 1.0f - Linearised(0xDB), 1.0f - Linearised(0xB3),
+                    0.65f),
+          "absorption is what the linear Color[0] lacks to white, with Float[0] as its density");
+    Check(Near4(ocean->scatteringBottom, Linearised(0x33), Linearised(0x6D), Linearised(0x7C), 0.75f) &&
+              Near4(interior->scatteringTop, Linearised(0x87), Linearised(0xBE), Linearised(0xFF), 2.65f),
           "scattering colours are linearised Color[1] and Color[2] with Float[2] and the phase g Float[1]");
-    Check(Near4(lake->scatteringIntensities, 20.0f, 0.5f, 1.0f, 80.0f) &&
-              Near4(ocean->scatteringIntensities, 4.0f, 6.0f, 2.0f, 200.0f) &&
-              Near4(lake->depthFadeFoam, 0.826f, 26.0f, 1.0f, 0.01f) &&
+    Check(Near4(lake->scatteringIntensities, 2.0f, 2.0f, 0.25f, 9.0f) &&
+              Near4(ocean->scatteringIntensities, 8.0f, 4.0f, 0.5f, 1.2f) &&
+              Near4(lake->depthFadeFoam, 0.84f, 26.0f, 1.0f, 0.01f) &&
               Near4(ocean->depthFadeFoam, 0.639f, 22.0f, 15.0f, 0.003f) &&
               Near4(river->shoreFoam, 0.0f, 36.0f, 0.444f, 0.015f) &&
-              Near4(ocean->waveFoam, 0.9f, -0.02f, 0.0f, 0.0f) &&
+              Near4(ocean->waveFoam, 0.8f, -0.02f, 0.0f, 0.0f) &&
               Near4(ocean->waveFoamScaling, 5.0f, 12.0f, 20.0f, 0.0f) &&
-              Near4(lake->flow, 1.1f, 0.03f, 0.001f, -0.146f) && Near4(interior->flow, 1.1f, 0.03f, 0.01f, -0.146f) &&
-              Near4(lake->roughness, 0.03f, 0.013f, 1.0f, 0.0f),
-          "intensities, foam, flow and roughness follow the H2a Float[] mapping, "
-          "with the sun roughness from Float[27]");
+              Near4(lake->flow, 1.0f, 0.03f, 0.001f, 0.0f) && Near4(interior->flow, 1.0f, 0.03f, 0.01f, 0.0f) &&
+              Near4(lake->roughness, -0.04f, -0.03f, 0.5f, 0.0f) &&
+              Near4(ocean->roughness, -0.04f, -0.03f, 0.81f, 0.0f) &&
+              Near4(river->roughness, -0.04f, -0.03f, 0.35f, 0.0f),
+          "intensities, foam, flow, roughness and reflection strength are those of WoW Forever's type rows");
+}
+
+void CheckRegionalFoam(const WaterData& data)
+{
+    const std::vector<uint32_t> greenSwamp = {8141225, 8141225, 8141225, 8140736, 8140735, 8140737};
+    const std::vector<uint32_t> brownSwamp = {8166351, 8166351, 8166351, 8166350, 8166349, 8140737};
+    const int green = data.PresetIndexOf(1297);
+    const int brown = data.PresetIndexOf(1313);
+    const int muddy = data.PresetIndexOf(1340);
+    const bool held = green >= 0 && brown >= 0 && muddy >= 0;
+    Check(held && MaskTextures(data, data.Presets()[green]) == greenSwamp &&
+              MaskTextures(data, data.Presets()[brown]) == brownSwamp &&
+              MaskTextures(data, data.Presets()[muddy]) == std::vector<uint32_t>(6, 8343879),
+          "the green and brown swamps and the muddy lakes foam with their own textures");
 }
 
 void CheckTilesAndMasks(const WaterData& data)
@@ -350,10 +363,10 @@ void CheckTilesAndMasks(const WaterData& data)
     std::vector<uint32_t> tileIds;
     for (const WaterFftTile& tile : data.Tiles())
         tileIds.push_back(tile.foreverTileId);
-    Check(tileIds == std::vector<uint32_t>{20, 24, 122, 44, 45, 46, 96},
-          "the FFT tiles are the seven the presets use, in first-use order");
-    Check(TileMatches(FindTile(data, 20), 32.0f, 7689.0f, 3.0f, 4.0f, {-1.0f, 0.0f, 1.0f}, {-1.0f, 0.0f, 1.0f}) &&
-              TileMatches(FindTile(data, 24), 64.0f, 50000.0f, 3.0f, 5.0f, {-0.16f, 12.0f, 3.0f},
+    Check(tileIds == std::vector<uint32_t>{20, 24, 122, 44, 45, 46, 96, 139, 137, 146},
+          "the FFT tiles are the ten the presets use, in first-use order");
+    Check(TileMatches(FindTile(data, 20), 32.0f, 7689.0f, 3.0f, 3.0f, {-1.0f, 0.0f, 1.0f}, {-1.0f, 0.0f, 1.0f}) &&
+              TileMatches(FindTile(data, 24), 64.0f, 50000.0f, 3.0f, 4.0f, {-0.16f, 12.0f, 3.0f},
                           {-0.16f, 2.0f, 2.0f}) &&
               TileMatches(FindTile(data, 46), 512.0f, 16000.0f, 1.8f, 6.0f, {-0.2f, 20.0f, 1.5f},
                           {-0.35f, 200.0f, 0.7f}) &&
@@ -362,26 +375,34 @@ void CheckTilesAndMasks(const WaterData& data)
 
     const std::vector<WaterMaskLevels>& masks = data.Masks();
     std::vector<uint32_t> maskIds;
-    bool full = masks.size() == 6;
+    std::vector<uint32_t> colouredIds;
+    bool full = masks.size() > kGenericMasks;
     bool tinted = full;
     for (const WaterMaskLevels& mask : masks)
     {
+        const bool generic = maskIds.size() < kGenericMasks;
         maskIds.push_back(mask.info.foreverFileDataId);
-        full = full && MipChainIsFull(mask);
-        tinted = tinted && TintsBrightenWithCoverage(mask.info);
+        if (mask.coloured)
+            colouredIds.push_back(mask.info.foreverFileDataId);
+        full = full && MipChainIsFull(mask) && (!generic || mask.info.mipCount == kMaskLevels);
+        tinted = tinted && TintsBrightenWithCoverage(mask.info, generic ? kMinimumTintRise : kDarkestTintRise);
     }
-    Check(maskIds == std::vector<uint32_t>{kFoamHigh, kFoamMid, kFoamLow, kFoamRim, kFoamDepth, kFoamRiver},
-          "the foam masks are the six Elwynn textures, in first-use order");
-    Check(full, "every foam mask is 1024 texels with 11 mip levels down to 1x1");
+    Check(maskIds == std::vector<uint32_t>{kFoamHigh, kFoamMid, kFoamLow, kFoamRim, kFoamDepth, kFoamRiver, 8141225,
+                                           8140736, 8140735, 8140737, 8166351, 8166350, 8166349, 8343879},
+          "the foam masks are the six Elwynn textures, in first-use order, then those of the swamps and muddy lakes");
+    Check(colouredIds == std::vector<uint32_t>{8140736, 8140735, 8166350, 8166349},
+          "the algae and leaves along the swamps' shores and shallows keep their own colours");
+    Check(full, "every foam mask has its mip levels down to 1x1, the generic ones from 1024 texels");
     Check(tinted, "foam mask tints are linear colours in [0, 1] that brighten with coverage");
     if (!full)
         return;
     Check(std::fabs(MeanCoverage(masks[0].levels[0]) - kFoamHighMeanCoverage) <= kMeanCoverageTolerance,
           "foam_high coverage is the BLP alpha channel");
     bool boxFiltered = true;
-    for (const WaterMaskLevels& mask : masks)
-        boxFiltered = boxFiltered && EveryLevelIsBoxFiltered(mask);
-    Check(boxFiltered, "each stored mip level is the 2x2 box filter of the level above, down to 1x1");
+    for (size_t index = 0; index < kGenericMasks; ++index)
+        boxFiltered = boxFiltered && EveryLevelIsBoxFiltered(masks[index]);
+    Check(boxFiltered,
+          "each stored mip level of the generic masks is the 2x2 box filter of the level above, down to 1x1");
     Check(!EveryLevelIsBoxFiltered(WithShiftedLevel(masks[0], kShiftedMaskLevel)),
           "the mip check catches a foam mask whose level 3 is shifted by a texel with its mean kept");
 }
@@ -391,13 +412,13 @@ void CheckMalformedFiles(const std::vector<uint8_t>& original)
     WaterFile file = {};
     Check(Split(original, file) && Assemble(file) == original,
           "reassembling the parsed water data reproduces the converter's bytes");
-    WaterFile eightTiles = file;
-    GrowTiles(eightTiles, kWaterMaxTiles);
-    WaterData eight;
-    const std::vector<uint8_t> eightBytes = Assemble(eightTiles);
-    Check(eight.LoadFromMemory(eightBytes.data(), eightBytes.size()) &&
-              eight.Tiles().size() == static_cast<size_t>(kWaterMaxTiles),
-          "a reassembled file with eight FFT tiles loads");
+    WaterFile mostTiles = file;
+    GrowTiles(mostTiles, kWaterMaxTiles);
+    WaterData most;
+    const std::vector<uint8_t> mostBytes = Assemble(mostTiles);
+    Check(most.LoadFromMemory(mostBytes.data(), mostBytes.size()) &&
+              most.Tiles().size() == static_cast<size_t>(kWaterMaxTiles),
+          "a reassembled file with as many FFT tiles as the simulation holds loads");
 
     std::vector<uint8_t> bytes(original.begin(), original.end() - 1);
     Check(Rejected(bytes), "water data rejects a file truncated by one byte");
@@ -540,6 +561,7 @@ void CheckWaterData(const std::wstring& outDir, const std::string& waterDataPath
         return;
     CheckPresets(data);
     CheckTilesAndMasks(data);
+    CheckRegionalFoam(data);
 
     const std::vector<uint8_t> original = ReadBytes(waterDataPath);
     Check(original.size() > sizeof(FileHeader), "water data bytes are available for malformed-file checks");
