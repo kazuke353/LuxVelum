@@ -508,9 +508,8 @@ void ForeverLookAtWorldDone()
     }
 }
 
-void ForeverLookAtFrameEnd()
+void ForeverLookAfterScreenEffects()
 {
-    g_glow = GlowFrame();
     __try
     {
         GradeWorldFrame();
@@ -520,6 +519,12 @@ void ForeverLookAtFrameEnd()
         g_gradingFailed = true;
         g_grading = GradingFrame();
     }
+}
+
+void ForeverLookAtFrameEnd()
+{
+    g_glow = GlowFrame();
+    ForeverLookAfterScreenEffects();
     g_frameRead = FrameRead();
     LogDebugSummary();
 }

@@ -40,6 +40,7 @@ bool OnGlueScreens();
 void ForeverLookAtPresent(FogDevice* device);
 void ForeverLookBeforeEarlyFog();
 void ForeverLookAtWorldDone();
+void ForeverLookAfterScreenEffects();
 void ForeverLookAtFrameEnd();
 bool DeliveredGlowThisFrame(float& amount);
 ForeverLookStatus LastForeverLookStatus();

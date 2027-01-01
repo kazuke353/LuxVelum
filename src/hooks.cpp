@@ -1839,6 +1839,11 @@ extern "C" void __cdecl vf_on_world_done()
     }
 }
 
+extern "C" void __cdecl vf_after_screen_effects()
+{
+    ForeverLookAfterScreenEffects();
+}
+
 __declspec(naked) static void WorldRenderThunk()
 {
     __asm {
@@ -1996,7 +2001,11 @@ __declspec(naked) static void ScreenEffectsThunk()
         pushad
         call vf_on_world_done
         popad
-        jmp dword ptr [g_screenEffectsTarget]
+        call dword ptr [g_screenEffectsTarget]
+        pushad
+        call vf_after_screen_effects
+        popad
+        ret
     }
 }
 
